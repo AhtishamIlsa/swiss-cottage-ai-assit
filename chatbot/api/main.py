@@ -3,6 +3,8 @@
 import os
 import re
 import json
+import tempfile
+import base64
 from pathlib import Path
 from typing import List, Optional, Dict, Any, TYPE_CHECKING
 
@@ -14,6 +16,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse, FileResponse, Response, StreamingResponse
 import asyncio
+import httpx
+import soundfile as sf
+import numpy as np
 
 import sys
 from pathlib import Path
@@ -46,13 +51,10 @@ from bot.client.prompt import generate_slot_question_prompt
 from helpers.log import get_logger
 from helpers.prettier import prettify_source
 
-# Speech modules
-from speech import GroqSTT, GroqTTS, VoiceActivityDetector
 from entities.document import Document
-import tempfile
-import base64
-import asyncio
-import httpx
+
+# Import speech modules for voice agent
+from speech import GroqSTT, GroqTTS, VoiceActivityDetector
 
 from .models import (
     ChatRequest,
@@ -6234,41 +6236,10 @@ async def serve_image(file_path: str):
         raise HTTPException(status_code=500, detail=f"Error serving image: {str(e)}")
 
 
-@app.post("/api/voice")
-async def voice_chat(
-    audio: bytes = None,
-    session_id: str = None,
-):
-    """HTTP fallback endpoint for voice conversation."""
-    from fastapi import UploadFile, File, Form
-    
-    try:
-        # This is a placeholder - actual implementation would use Form data
-        # For now, return error suggesting WebSocket
-        return JSONResponse(
-            status_code=501,
-            content={"error": "HTTP voice endpoint not fully implemented. Please use WebSocket /ws/voice"}
-        )
-    except Exception as e:
-        logger.error(f"Error in voice endpoint: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
-
-
 @app.get("/favicon.ico")
 async def favicon():
     """Handle favicon requests to prevent 404 errors."""
     return Response(status_code=204)  # No Content
-
-
-@app.get("/")
-async def root():
-    """Root endpoint."""
-    return {
-        "message": "RAG Chatbot API",
-        "version": "1.0.0",
-        "docs": "/docs",
-        "health": "/api/health",
-    }
 
 
 @app.websocket("/ws/voice")
@@ -6280,28 +6251,42 @@ async def websocket_voice_conversation(websocket: WebSocket):
         # Send connected message immediately
         await websocket.send_json({"type": "connected", "message": "WebSocket connected"})
         
-        # Initialize speech modules and LLM dependencies asynchronously
+        # Initialize speech modules
         logger.info("Initializing speech modules...")
         await websocket.send_json({"type": "status", "message": "Initializing speech modules..."})
         
-        # Initialize STT, TTS, and VAD
-        stt = GroqSTT()
-        tts = GroqTTS()
-        vad = VoiceActivityDetector()
+        try:
+            stt = GroqSTT()
+            tts = GroqTTS()
+            vad = VoiceActivityDetector()
+        except ValueError as e:
+            error_msg = str(e)
+            if "API key" in error_msg or "GROQ_API_KEY" in error_msg:
+                await websocket.send_json({
+                    "type": "error",
+                    "message": "GROQ_API_KEY environment variable is not set. Please set it before starting the voice agent service."
+                })
+                logger.error("GROQ_API_KEY not set")
+                return
+            else:
+                await websocket.send_json({
+                    "type": "error",
+                    "message": f"Failed to initialize speech modules: {error_msg}"
+                })
+                logger.error(f"Speech module initialization failed: {error_msg}")
+                return
+        except Exception as e:
+            error_msg = str(e)
+            await websocket.send_json({
+                "type": "error",
+                "message": f"Failed to initialize speech modules: {error_msg}"
+            })
+            logger.error(f"Speech module initialization failed: {error_msg}", exc_info=True)
+            return
         
         await websocket.send_json({"type": "status", "message": "Speech modules initialized"})
-        
-        # Initialize LLM and vector store
-        logger.info("Initializing LLM and vector store...")
-        await websocket.send_json({"type": "status", "message": "Initializing LLM and vector store..."})
-        
-        llm = get_llm_client()
-        vector_store = get_vector_store()
-        intent_router = get_intent_router()
-        ctx_synthesis_strategy = get_ctx_synthesis_strategy("create-and-refine")
-        
-        await websocket.send_json({"type": "ready", "message": "All dependencies initialized"})
-        logger.info("All dependencies initialized, ready for voice conversation")
+        await websocket.send_json({"type": "ready", "message": "Voice agent ready"})
+        logger.info("Voice agent ready for conversation")
         
         # Wait for init message from client
         init_data = await websocket.receive_json()
@@ -6310,9 +6295,9 @@ async def websocket_voice_conversation(websocket: WebSocket):
             return
         
         session_id = init_data.get("session_id", "default_session")
-        chat_history = session_manager.get_or_create_session(session_id, total_length=2)
-        # Initialize slot manager for voice endpoint (same as text endpoint)
-        slot_manager = session_manager.get_or_create_slot_manager(session_id, llm)
+        
+        # Get the base URL for chatbot API (use same host/port as this API)
+        chatbot_api_url = os.getenv("CHATBOT_API_URL", "http://localhost:8002")
         
         # Main conversation loop
         while True:
@@ -6325,22 +6310,21 @@ async def websocket_voice_conversation(websocket: WebSocket):
                     audio_bytes = data["bytes"]
                     
                     try:
-                        # Save WAV audio to temp file (Web Audio API sends WAV directly)
+                        # Validate audio bytes
+                        if not audio_bytes or len(audio_bytes) < 100:
+                            await websocket.send_json({
+                                "type": "error",
+                                "message": "Invalid audio data - please try speaking again"
+                            })
+                            continue
+                        
+                        # Save WAV audio to temp file
                         tmp_audio_path = None
                         try:
-                            # Validate audio bytes before processing
-                            if not audio_bytes or len(audio_bytes) < 100:
-                                await websocket.send_json({
-                                    "type": "error",
-                                    "message": "Invalid audio data - please try speaking again"
-                                })
-                                continue
-                            
                             with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp_audio:
                                 tmp_audio.write(audio_bytes)
                                 tmp_audio_path = tmp_audio.name
                             
-                            # Verify file was written correctly
                             if not os.path.exists(tmp_audio_path) or os.path.getsize(tmp_audio_path) == 0:
                                 await websocket.send_json({
                                     "type": "error",
@@ -6350,22 +6334,16 @@ async def websocket_voice_conversation(websocket: WebSocket):
                             
                             logger.info(f"📁 Saved WAV file: {tmp_audio_path}, size: {os.path.getsize(tmp_audio_path)} bytes")
                             
-                            # Validate audio with VAD before transcription
+                            # Validate audio with VAD
                             try:
-                                import soundfile as sf
-                                import numpy as np
-                                
-                                # Load audio data for VAD validation
                                 audio_data, sample_rate = sf.read(tmp_audio_path)
                                 
                                 # Convert to mono if stereo
                                 if len(audio_data.shape) > 1:
                                     audio_data = np.mean(audio_data, axis=1)
                                 
-                                # Calculate RMS before VAD for debugging
-                                import numpy as np
                                 audio_rms = np.sqrt(np.mean(audio_data ** 2))
-                                logger.info(f"🔍 Audio stats - RMS: {audio_rms:.4f}, Sample rate: {sample_rate}, Length: {len(audio_data)}, Duration: {len(audio_data)/sample_rate:.2f}s")
+                                logger.info(f"🔍 Audio stats - RMS: {audio_rms:.4f}, Sample rate: {sample_rate}")
                                 
                                 # Detect voice using VAD
                                 has_voice, confidence, primary_speaker = vad.detect_voice(
@@ -6374,51 +6352,42 @@ async def websocket_voice_conversation(websocket: WebSocket):
                                     enhance=True
                                 )
                                 
-                                logger.info(f"🔍 VAD validation - Has voice: {has_voice}, Confidence: {confidence:.2f}, Primary speaker: {primary_speaker}, Audio RMS: {audio_rms:.4f}, Threshold: {vad.energy_threshold:.4f}")
+                                logger.info(f"🔍 VAD validation - Has voice: {has_voice}, Confidence: {confidence:.2f}")
                                 
-                                # Reject if no voice detected, but allow fallback if RMS is reasonable
-                                # (frontend already validated, so trust it if RMS is good)
+                                # Reject if no voice detected
                                 if not has_voice:
-                                    # Frontend validates with RMS >= 0.05, so if backend RMS is >= 0.04, trust frontend
                                     if audio_rms >= 0.04:
-                                        logger.info(f"VAD says no voice, but RMS {audio_rms:.4f} is reasonable - frontend validated, accepting")
+                                        logger.info(f"VAD says no voice, but RMS {audio_rms:.4f} is reasonable - accepting")
                                         has_voice = True
-                                        confidence = min(audio_rms / vad.energy_threshold, 1.0)  # Recalculate confidence
                                     else:
-                                        logger.warning(f"Rejecting - VAD detected no voice and RMS too low. RMS: {audio_rms:.4f}, Confidence: {confidence:.2f}")
+                                        logger.warning(f"Rejecting - VAD detected no voice. RMS: {audio_rms:.4f}")
                                         await websocket.send_json({
                                             "type": "error",
                                             "message": "No human speech detected in audio - please try speaking again"
                                         })
                                         continue
                                 
-                                # Reject if confidence is too low (likely noise or poor quality)
-                                # Lowered threshold to 0.1 to be more lenient since frontend already validated
                                 if confidence < 0.1:
-                                    # If RMS is reasonable, recalculate confidence
                                     if audio_rms >= 0.04:
                                         confidence = min(audio_rms / vad.energy_threshold, 1.0)
-                                        logger.info(f"Recalculated confidence from RMS: {confidence:.2f}")
                                     else:
-                                        logger.warning(f"Rejecting - VAD confidence too low: {confidence:.2f} (minimum: 0.1) and RMS too low: {audio_rms:.4f}")
+                                        logger.warning(f"Rejecting - VAD confidence too low: {confidence:.2f}")
                                         await websocket.send_json({
                                             "type": "error",
                                             "message": "Speech quality too low - please speak more clearly"
                                         })
                                         continue
                                 
-                                logger.info(f"✅ VAD validation passed - Confidence: {confidence:.2f}, Primary speaker: {primary_speaker}")
+                                logger.info(f"✅ VAD validation passed - Confidence: {confidence:.2f}")
                                 
                             except Exception as vad_error:
-                                # If VAD validation fails, log but continue (don't block transcription)
                                 logger.warning(f"VAD validation error: {vad_error}, continuing with transcription")
                             
                             # Transcribe the WAV file
                             transcribed_text = stt.transcribe(tmp_audio_path, language="en", temperature=0.0)
-                            print(f"🎤 STT Transcribed text: {transcribed_text}")
+                            logger.info(f"🎤 STT Transcribed text: {transcribed_text}")
                             
                         except Exception as file_error:
-                            # Catch any file-related errors
                             logger.error(f"Error processing audio file: {file_error}")
                             await websocket.send_json({
                                 "type": "error",
@@ -6433,10 +6402,8 @@ async def websocket_voice_conversation(websocket: WebSocket):
                                 except Exception:
                                     pass
                         
-                        # Validate transcription - reject very short or common false positives
+                        # Validate transcription
                         transcribed_text_clean = transcribed_text.strip().lower() if transcribed_text else ""
-                        
-                        # Reject common false positives from silence/noise
                         false_positives = ["thank you", "thanks", "ok", "okay", "yes", "no", "uh", "um", "ah", "hmm"]
                         
                         if not transcribed_text or len(transcribed_text.strip()) < 3:
@@ -6446,7 +6413,6 @@ async def websocket_voice_conversation(websocket: WebSocket):
                             })
                             continue
                         
-                        # Reject if transcription is just a false positive (likely noise/silence)
                         if transcribed_text_clean in false_positives:
                             await websocket.send_json({
                                 "type": "error",
@@ -6454,16 +6420,12 @@ async def websocket_voice_conversation(websocket: WebSocket):
                             })
                             continue
                         
-                        # Call the streaming chat API to process the transcribed text
-                        # This ensures voice uses the same logic as text chat
-                        logger.info(f"📤 Sending transcribed text to streaming chat API: {transcribed_text}")
+                        # Call chatbot API using the streaming endpoint
+                        logger.info(f"📤 Sending transcribed text to chatbot API: {transcribed_text}")
                         
                         try:
-                            # Get base URL from environment or use default
-                            base_url = os.getenv("API_BASE_URL", "http://localhost:8002")
-                            stream_url = f"{base_url}/api/chat/stream"
+                            stream_url = f"{chatbot_api_url}/api/chat/stream"
                             
-                            # Prepare request for streaming API
                             chat_request_data = {
                                 "question": transcribed_text,
                                 "session_id": session_id,
@@ -6476,7 +6438,7 @@ async def websocket_voice_conversation(websocket: WebSocket):
                                 async with client.stream("POST", stream_url, json=chat_request_data) as response:
                                     if response.status_code != 200:
                                         error_text = await response.aread()
-                                        raise Exception(f"Chat API returned {response.status_code}: {error_text.decode()}")
+                                        raise Exception(f"Chatbot API returned {response.status_code}: {error_text.decode()}")
                                     
                                     # Collect streaming response
                                     full_answer = ""
@@ -6492,11 +6454,9 @@ async def websocket_voice_conversation(websocket: WebSocket):
                                             data = json.loads(line[6:])  # Remove "data: " prefix
                                             
                                             if data.get("type") == "token":
-                                                # Accumulate tokens as they stream
                                                 full_answer += data.get("chunk", "")
                                             
                                             elif data.get("type") == "done":
-                                                # Final response with complete answer
                                                 full_answer = data.get("answer", full_answer)
                                                 sources_list = data.get("sources", [])
                                                 cottage_images = data.get("cottage_images", {})
@@ -6504,17 +6464,13 @@ async def websocket_voice_conversation(websocket: WebSocket):
                                                 break
                                             
                                             elif data.get("type") == "error":
-                                                raise Exception(data.get("message", "Error from chat API"))
+                                                raise Exception(data.get("message", "Error from chatbot API"))
                                         
                                         except json.JSONDecodeError as e:
                                             logger.warning(f"Failed to parse SSE data: {line[:100]}, error: {e}")
                                             continue
                             
-                            logger.info(f"✅ Received answer from streaming API: {full_answer[:200]}...")
-                            
-                            # Update chat history
-                            if full_answer:
-                                chat_history.append(f"question: {transcribed_text}, answer: {full_answer}")
+                            logger.info(f"✅ Received answer from chatbot API: {full_answer[:200]}...")
                             
                             # Validate answer before TTS
                             if not full_answer or len(full_answer.strip()) < 10:
@@ -6545,8 +6501,8 @@ async def websocket_voice_conversation(websocket: WebSocket):
                                 })
                                 continue
                             
-                            # Generate TTS audio from the streamed answer
-                            print(f"🔊 Generating TTS audio for answer...")
+                            # Generate TTS audio
+                            logger.info(f"🔊 Generating TTS audio for answer...")
                             tts_audio_bytes = tts.synthesize(full_answer)
                             
                             # Send answer text and audio
@@ -6562,7 +6518,7 @@ async def websocket_voice_conversation(websocket: WebSocket):
                             })
                         
                         except httpx.TimeoutException:
-                            logger.error("Timeout calling streaming chat API")
+                            logger.error("Timeout calling chatbot API")
                             await websocket.send_json({
                                 "type": "error",
                                 "message": "Request timed out. Please try again."
@@ -6570,37 +6526,24 @@ async def websocket_voice_conversation(websocket: WebSocket):
                             continue
                         
                         except Exception as e:
-                            logger.error(f"Error calling streaming chat API: {e}", exc_info=True)
+                            logger.error(f"Error calling chatbot API: {e}", exc_info=True)
                             await websocket.send_json({
                                 "type": "error",
                                 "message": f"Error processing question: {str(e)}"
                             })
                             continue
-                        
                     except Exception as e:
-                        logger.error(f"Error processing voice input: {e}", exc_info=True)
+                        logger.error(f"Error processing audio data: {e}", exc_info=True)
                         await websocket.send_json({
                             "type": "error",
                             "message": f"Error processing audio: {str(e)}"
                         })
-                    finally:
-                        # Clean up temporary files if they were created
-                        cleanup_paths = []
-                        if 'tmp_audio_path' in locals() and tmp_audio_path:
-                            cleanup_paths.append(tmp_audio_path)
-                        
-                        for path in cleanup_paths:
-                            try:
-                                if path and os.path.exists(path):
-                                    os.unlink(path)
-                            except Exception:
-                                pass
+                        continue
                 
                 elif "text" in data:
                     # Text message (for control messages)
                     message = json.loads(data["text"])
                     if message.get("type") == "cancel":
-                        # Client requested cancellation
                         await websocket.send_json({"type": "cancelled"})
                 
             except WebSocketDisconnect:
@@ -6624,3 +6567,15 @@ async def websocket_voice_conversation(websocket: WebSocket):
             })
         except:
             pass
+
+
+@app.get("/")
+async def root():
+    """Root endpoint."""
+    return {
+        "message": "RAG Chatbot API",
+        "version": "1.0.0",
+        "docs": "/docs",
+        "health": "/api/health",
+    }
+

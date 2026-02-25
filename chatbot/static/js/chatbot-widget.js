@@ -1,15 +1,57 @@
 /**
  * Swiss Cottages Chatbot Widget
  * Auto-initializes when script loads
+ * 
+ * Version Management:
+ * - If using chatbot-widget-loader.js: Update WIDGET_VERSION in the loader file only
+ * - If loading directly: Update BUILD_TIMESTAMP here and use ?v=BUILD_TIMESTAMP in script tag
+ * 
+ * RECOMMENDED: Use chatbot-widget-loader.js - you only update version in ONE place!
  */
 
 (function () {
     'use strict';
 
+    // Isolate widget from WordPress plugin errors (like Smart Slider WebGL errors)
+    // Wrap in try-catch to prevent external errors from breaking the widget
+    try {
+        // Suppress WebGL errors from other plugins that might interfere
+        const originalConsoleError = console.error;
+        console.error = function (...args) {
+            // Filter out WebGL errors from Smart Slider and other plugins
+            const errorMsg = args.join(' ');
+            if (errorMsg.includes('WebGL') ||
+                errorMsg.includes('smartslider') ||
+                errorMsg.includes('shaderSource')) {
+                // Silently ignore these errors - they're from WordPress plugins, not our widget
+                return;
+            }
+            // Log other errors normally
+            originalConsoleError.apply(console, args);
+        };
+    } catch (e) {
+        // If error suppression fails, continue anyway
+    }
+
+    // Build timestamp - Only needed if loading this file directly (without loader)
+    // Format: YYYYMMDD (e.g., 20240101 for January 1, 2024)
+    const BUILD_TIMESTAMP = '20240101';
+
+    // Version for cache busting
+    const WIDGET_VERSION = BUILD_TIMESTAMP;
+
     class ChatbotWidget {
         constructor(config = {}) {
             // Configuration
             this.apiUrl = config.apiUrl || this.getApiUrlFromScript() || 'http://localhost:8000';
+            // Validate and normalize apiUrl
+            if (!this.apiUrl || this.apiUrl === '/' || this.apiUrl.trim() === '') {
+                console.warn('Invalid apiUrl detected, using default:', this.apiUrl);
+                this.apiUrl = 'http://localhost:8000';
+            }
+            // Remove trailing slash if present
+            this.apiUrl = this.apiUrl.replace(/\/+$/, '');
+            console.log('Chatbot widget initialized with API URL:', this.apiUrl);
             this.sessionId = this.getOrCreateSessionId();
             this.theme = config.theme || 'light';
             this.position = config.position || 'bottom-right';
@@ -20,47 +62,99 @@
             this.isFullscreen = false;
             this.isLoading = false;
             this.messages = [];
+            this.lastQuestion = null;
+
+            // Voice agent configuration - auto-detect from API URL if not specified
+            // Default to same domain as API (voice agent is routed through main domain on port 443)
+            this.voiceAgentUrl = config.voiceAgentUrl || this.getVoiceAgentUrl() || this.autoDetectVoiceAgentUrl() || this.apiUrl || 'http://localhost:8000';
 
             // Voice recording state
             this.isRecording = false;
             this.isProcessingAudio = false;
-            this.isWaitingForResponse = false; // Track if we're waiting for LLM response
-            this.isPlayingTTS = false; // Track if TTS audio is currently playing
-            this.mediaRecorder = null;
-            this.audioChunks = [];
-            this.websocket = null;
+            this.isWaitingForResponse = false;
+            this.isPlayingTTS = false;
+            this.voiceWebSocket = null;
             this.audioContext = null;
             this.audioStream = null;
-            this.audioProcessor = null;
-            this.audioBuffer = []; // For Web Audio API recording (PCM data)
+            this.analyserNode = null;
+            this.audioSource = null;
+            this.audioBuffer = [];
             this.silenceTimer = null;
             this.currentAudio = null;
-            this.voiceDetected = false; // Track if we've detected actual human voice
-            this.mediaRecorderStopped = false; // Track if MediaRecorder has fully stopped
-            this.pendingProcess = null; // Track pending process after stop
-            this.recordingStartTime = null; // Track when recording started
-            this.consecutiveNoiseCount = 0; // Track consecutive noise detections to reduce logging
-            this.lastNoiseType = null; // Track last noise type to avoid duplicate logs
+            this.voiceDetected = false;
+            this.animationFrameId = null;
+            this.waveformAnimationId = null;
 
-            // Advanced voice detection improvements
-            this.backgroundNoiseLevel = 0.0; // Track background noise level
-            this.noiseSamples = []; // Store noise samples for calibration
-            this.isCalibrating = true; // Calibration phase (first 2 seconds)
-            this.voiceHistory = []; // Track voice detection over time for temporal continuity
-            this.fftAnalyzer = null; // FFT analyzer node for frequency analysis
-            this.fftSize = 2048; // FFT size for frequency analysis
+            // Voice detection settings
+            this.minRMSForRecording = 0.03;
+            this.minConfidenceForRecording = 0.25;
+            this.speechHistory = [];
+            this.speechHistorySize = 15;
+            this.minSpeechFrames = 4;
 
-            // Real-time speech recognition
-            this.speechRecognition = null;
-            this.realTimeTranscript = ''; // Current transcript being built
-            this.interimTranscript = ''; // Interim results from speech recognition
-            this.interruptionSpeechHistory = []; // Track speech detections for interruption (must be sustained)
+            // Interruption detection settings
+            this.interruptionHistory = [];
+            this.interruptionHistorySize = 8; // Reduced for faster detection during TTS
+            this.interruptionConfidenceThreshold = 0.55; // Require 55% of frames to have speech (lowered for TTS)
+            this.interruptionRMSThreshold = 0.10; // RMS threshold during TTS (balanced to filter echo but catch speech)
+            this.interruptionMinDuration = 150; // Minimum 150ms of sustained speech (faster response)
+            this.ttsStartTime = null;
+            this.interruptionCooldown = 300; // Disable interruption for first 0.3 seconds of TTS (reduced)
+            this.interruptionMonitorId = null;
 
-            this.lastQuestion = null;
+            // Speech frequency detection (human voice: 300-3400 Hz)
+            this.speechFreqLow = 300;
+            this.speechFreqHigh = 3400;
+            this.speechFreqThreshold = 0.25; // At least 25% of energy in speech frequencies (lowered for TTS)
 
             // Initialize
             this.initUI();
             this.bindEvents();
+        }
+
+        getVoiceAgentUrl() {
+            const scripts = document.getElementsByTagName('script');
+            for (let script of scripts) {
+                // Check for voice agent URL in data attribute (from widget script or loader script)
+                if (script.dataset && script.dataset.voiceAgentUrl) {
+                    console.log('Detected voice agent URL from data attribute:', script.dataset.voiceAgentUrl);
+                    return script.dataset.voiceAgentUrl;
+                }
+            }
+            return null;
+        }
+
+        autoDetectVoiceAgentUrl() {
+            // Use same domain and port as API URL (port 443/HTTPS)
+            // Voice agent is now routed through the main domain on port 443
+            if (this.apiUrl) {
+                try {
+                    const apiUrlObj = new URL(this.apiUrl);
+                    // Use same protocol, hostname, and port (no separate port needed)
+                    const voiceAgentUrl = `${apiUrlObj.protocol}//${apiUrlObj.host}`;
+                    console.log('Auto-detected voice agent URL from API URL (same domain):', voiceAgentUrl);
+                    return voiceAgentUrl;
+                } catch (e) {
+                    console.warn('Failed to parse API URL for voice agent detection:', this.apiUrl, e);
+                }
+            }
+
+            // Fallback: try to detect from widget script location
+            const scripts = document.getElementsByTagName('script');
+            for (let script of scripts) {
+                if (script.src && script.src.includes('chatbot-widget.js')) {
+                    try {
+                        const url = new URL(script.src);
+                        const baseUrl = `${url.protocol}//${url.host}`;
+                        console.log('Auto-detected voice agent URL from widget script:', baseUrl);
+                        return baseUrl;
+                    } catch (e) {
+                        console.warn('Failed to parse script URL:', script.src, e);
+                    }
+                }
+            }
+
+            return null;
         }
 
         getApiUrlFromScript() {
@@ -69,13 +163,23 @@
             for (let script of scripts) {
                 if (script.src && script.src.includes('chatbot-widget.js')) {
                     // Extract base URL from script src
-                    const url = new URL(script.src);
-                    return `${url.protocol}//${url.host}`;
+                    try {
+                        const url = new URL(script.src);
+                        const apiUrl = `${url.protocol}//${url.host}`;
+                        console.log('Detected API URL from script src:', apiUrl);
+                        return apiUrl;
+                    } catch (e) {
+                        console.warn('Failed to parse script URL:', script.src, e);
+                        return null;
+                    }
                 }
                 if (script.dataset && script.dataset.apiUrl) {
-                    return script.dataset.apiUrl;
+                    const apiUrl = script.dataset.apiUrl;
+                    console.log('Detected API URL from data attribute:', apiUrl);
+                    return apiUrl;
                 }
             }
+            console.log('No API URL found in script tags, will use default');
             return null;
         }
 
@@ -86,10 +190,7 @@
 
             // Clear any old session from backend when creating new session
             // This ensures backend doesn't have stale history
-            // Call asynchronously to not block initialization
-            this.clearBackendSession(sessionId).catch(() => {
-                // Ignore errors - this is just cleanup
-            });
+            this.clearBackendSession(sessionId);
 
             return sessionId;
         }
@@ -133,7 +234,6 @@
                 chatWindow.style.display = 'flex'; // Ensure it's displayed
                 this.isFullscreen = true;
                 document.body.style.overflow = 'hidden';
-
 
                 // Update button icon to minimize
                 if (fullscreenBtn) {
@@ -208,18 +308,6 @@
                     disclaimer.style.opacity = '1';
                 }
 
-                // Update icon to restore
-                if (fullscreenBtn) {
-                    fullscreenBtn.innerHTML = `
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"></path>
-                        </svg>
-                    `;
-                    fullscreenBtn.style.display = 'flex';
-                    fullscreenBtn.style.visibility = 'visible';
-                    fullscreenBtn.style.opacity = '1';
-                }
-
                 // Update button icon to minimize (already done above)
             } else {
                 // Exit fullscreen (minimize to small window)
@@ -234,8 +322,6 @@
                     header.style.visibility = 'visible';
                     header.style.opacity = '1';
                 }
-
-                // Update icon to fullscreen
 
                 // Update icon back to fullscreen (expand)
                 if (fullscreenBtn) {
@@ -264,6 +350,9 @@
         }
 
         fillPromptFromCard(text, intent = null) {
+            // Convert recommendation text to natural query
+            let optimizedQuery = this.normalizeRecommendationToQuery(text);
+
             // Map card prompts to optimized queries that trigger specific intents
             const queryMap = {
                 "Check availability & book a cottage": "I want to check availability and book a cottage for my dates",
@@ -272,8 +361,8 @@
                 "Location & nearby attractions": "Tell me about the location and nearby attractions near Swiss Cottages Bhurban"
             };
 
-            // Use optimized query if available, otherwise use original text
-            const optimizedQuery = queryMap[text] || text;
+            // Use queryMap if available, otherwise use normalized query
+            optimizedQuery = queryMap[text] || optimizedQuery;
 
             const input = document.getElementById('chatbot-input');
             if (input) {
@@ -288,6 +377,111 @@
                 input.style.height = 'auto';
                 input.style.height = Math.min(input.scrollHeight, 200) + 'px';
             }
+        }
+
+        normalizeRecommendationToQuery(recommendationText) {
+            /**
+             * Convert recommendation text into a natural query.
+             * Examples:
+             * - "Would you like to know more about amenities?" → "tell me about amenities"
+             * - "Show me pictures of Cottage 9" → "show me pictures of cottage 9"
+             * - "What's the pricing per night?" → "what's the pricing per night"
+             */
+            let query = recommendationText.trim();
+
+            // Remove common recommendation prefixes
+            const prefixes = [
+                /^would you like to know more about/i,
+                /^would you like to/i,
+                /^are you looking for/i,
+                /^are you interested in/i,
+                /^do you want to know/i,
+                /^want to know/i,
+                /^interested in/i
+            ];
+
+            for (const prefix of prefixes) {
+                if (prefix.test(query)) {
+                    // Extract the topic after the prefix
+                    query = query.replace(prefix, '').trim();
+                    // Remove trailing question marks and periods
+                    query = query.replace(/[?.]$/, '').trim();
+
+                    // Convert to natural query format
+                    if (query.toLowerCase().startsWith('the ')) {
+                        query = query.substring(4);
+                    }
+                    if (query.toLowerCase().startsWith('about ')) {
+                        query = query.substring(6);
+                    }
+
+                    // Add "tell me about" or "what" prefix if it's a topic
+                    const topicKeywords = ['amenities', 'facilities', 'services', 'options', 'attractions', 'safety', 'kitchen', 'pricing', 'prices'];
+                    const isTopic = topicKeywords.some(keyword => query.toLowerCase().includes(keyword));
+
+                    if (isTopic && !query.toLowerCase().startsWith('tell me') && !query.toLowerCase().startsWith('what') && !query.toLowerCase().startsWith('show me')) {
+                        query = `tell me about ${query}`;
+                    }
+                    break;
+                }
+            }
+
+            // Handle questions that start with "What's" or "What are"
+            if (/^what'?s?\s+(the\s+)?/i.test(query)) {
+                // Keep as is - it's already a question
+                return query;
+            }
+
+            // Handle "Show me" - keep as is
+            if (/^show me/i.test(query)) {
+                return query;
+            }
+
+            // Handle statements that should become questions
+            // CRITICAL: Don't add "tell me about" to queries that start with "I want" or "I need"
+            if (!query.endsWith('?') && !/^(tell me|what|show me|where|how|is|are|do|can|i want|i need)/i.test(query)) {
+                // If it's a statement, convert to question
+                if (query.toLowerCase().includes('pricing') || query.toLowerCase().includes('price')) {
+                    query = `what's the ${query}`;
+                } else if (query.toLowerCase().includes('available') || query.toLowerCase().includes('availability')) {
+                    query = `tell me about ${query}`;
+                } else {
+                    query = `tell me about ${query}`;
+                }
+            }
+
+            // Clean up: remove "such as" clauses and extra details
+            query = query.replace(/\s*,?\s*such as[^?]*/gi, '');
+            query = query.replace(/\s*,?\s*like[^?]*/gi, '');
+            query = query.replace(/\s*,?\s*for example[^?]*/gi, '');
+
+            // Remove mentions of things not in FAQ (spa, gym, pool, etc.)
+            const unavailableTerms = [
+                /\s*(?:or|and)\s+spa\s+facilities?/gi,
+                /spa\s+facilities?/gi,
+                /\s*(?:or|and)\s+dining\s+options?/gi,  // "dining options" is vague - use "chef services" or "kitchen" instead
+                /\s*(?:or|and)\s+services?/gi  // Too vague
+            ];
+
+            for (const pattern of unavailableTerms) {
+                query = query.replace(pattern, '');
+            }
+
+            // If query mentions "amenities and services" or similar, simplify to just "amenities" or "facilities"
+            query = query.replace(/amenities\s+and\s+services/gi, 'amenities');
+            query = query.replace(/services\s+and\s+amenities/gi, 'amenities');
+            query = query.replace(/\s+and\s+services/gi, '');
+
+            // Clean up multiple spaces
+            query = query.replace(/\s+/g, ' ').trim();
+
+            // Final cleanup
+            query = query.trim();
+            if (!query.endsWith('?') && !query.endsWith('.')) {
+                query = query + '?';
+            }
+
+            return query;
         }
 
         async restartConversation() {
@@ -319,15 +513,14 @@
         }
 
         initUI() {
-            try {
-                // Create widget container
-                const widget = document.createElement('div');
-                widget.id = 'chatbot-widget';
-                widget.className = `chatbot-widget chatbot-${this.position}`;
-                widget.innerHTML = `
+            // Create widget container
+            const widget = document.createElement('div');
+            widget.id = 'chatbot-widget';
+            widget.className = `chatbot-widget chatbot-${this.position}`;
+            widget.innerHTML = `
                 <button id="chatbot-toggle" class="chatbot-toggle" aria-label="Open chat">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="display: block; color: white; stroke: currentColor;">
-                        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" style="fill: none; stroke: currentColor;"></path>
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
                     </svg>
                 </button>
                 <div id="chatbot-window" class="chatbot-window" style="display: none;">
@@ -408,6 +601,24 @@
                     </div>
                     <div class="chatbot-input-container">
                         <div class="chatbot-input-wrapper">
+                            <button id="chatbot-voice" class="chatbot-voice" aria-label="Voice input" title="Voice input">
+                                <svg class="chatbot-voice-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+                                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                                    <line x1="12" y1="19" x2="12" y2="23"></line>
+                                    <line x1="8" y1="23" x2="16" y2="23"></line>
+                                </svg>
+                                <div class="chatbot-voice-waveform" style="display: none;">
+                                    <span class="wave-bar"></span>
+                                    <span class="wave-bar"></span>
+                                    <span class="wave-bar"></span>
+                                    <span class="wave-bar"></span>
+                                    <span class="wave-bar"></span>
+                                </div>
+                                <svg class="chatbot-voice-checkmark" style="display: none;" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                                    <polyline points="20 6 9 17 4 12"></polyline>
+                                </svg>
+                            </button>
                             <textarea 
                                 id="chatbot-input" 
                                 class="chatbot-input" 
@@ -415,14 +626,6 @@
                                 rows="1"
                                 autocomplete="off"
                             ></textarea>
-                            <button id="chatbot-voice" class="chatbot-voice" aria-label="Voice input" title="Voice input">
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
-                                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
-                                    <line x1="12" y1="19" x2="12" y2="23"></line>
-                                    <line x1="8" y1="23" x2="16" y2="23"></line>
-                                </svg>
-                            </button>
                             <button id="chatbot-send" class="chatbot-send" aria-label="Send message" disabled>
                                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                     <line x1="22" y1="2" x2="11" y2="13"></line>
@@ -437,38 +640,30 @@
                 </div>
             `;
 
-                // Ensure body exists before appending
-                if (!document.body) {
-                    console.error('Document body not found, waiting...');
-                    setTimeout(() => this.initUI(), 100);
-                    return;
-                }
+            document.body.appendChild(widget);
 
-                document.body.appendChild(widget);
-                console.log('Chatbot widget element appended to DOM', widget);
-
-                // Show welcome screen initially
-                this.showWelcomeScreen();
-                console.log('Chatbot widget UI initialized successfully');
-            } catch (error) {
-                console.error('Error initializing chatbot UI:', error);
-                // Still try to create a minimal widget if UI creation fails
-                if (document.body) {
-                    const fallbackWidget = document.createElement('div');
-                    fallbackWidget.id = 'chatbot-widget';
-                    fallbackWidget.className = `chatbot-widget chatbot-${this.position}`;
-                    fallbackWidget.innerHTML = '<button id="chatbot-toggle" class="chatbot-toggle">💬</button>';
-                    document.body.appendChild(fallbackWidget);
+            // Ensure window is hidden on mobile initially
+            if (this.isMobileDevice()) {
+                const chatWindow = document.getElementById('chatbot-window');
+                if (chatWindow) {
+                    chatWindow.style.display = 'none';
+                    chatWindow.style.visibility = 'hidden';
+                    chatWindow.style.opacity = '0';
                 }
+                // Ensure widget doesn't have chatbot-open class initially
+                widget.classList.remove('chatbot-open');
             }
+
+            // Show welcome screen initially (only when window is opened)
+            // Don't show it on initial load
         }
 
         bindEvents() {
             const toggle = document.getElementById('chatbot-toggle');
             const close = document.getElementById('chatbot-close');
             const send = document.getElementById('chatbot-send');
-            const voice = document.getElementById('chatbot-voice');
             const input = document.getElementById('chatbot-input');
+            const voiceBtn = document.getElementById('chatbot-voice');
             const menuBtn = document.getElementById('chatbot-menu');
             const menuDropdown = document.getElementById('chatbot-menu-dropdown');
             const restartBtn = document.getElementById('chatbot-restart');
@@ -477,9 +672,19 @@
             toggle.addEventListener('click', () => this.toggleChat());
             close.addEventListener('click', () => this.toggleChat());
             send.addEventListener('click', () => this.sendMessage());
-            if (voice) {
-                voice.addEventListener('click', () => this.toggleRecording());
+
+            // Voice button
+            if (voiceBtn) {
+                voiceBtn.addEventListener('click', () => this.toggleVoiceRecording());
             }
+            // Add touch event for mobile devices
+            send.addEventListener('touchend', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!send.disabled) {
+                    this.sendMessage();
+                }
+            }, { passive: false });
 
             // Suggestion card clicks
             const suggestionCards = document.querySelectorAll('.chatbot-suggestion-card');
@@ -604,68 +809,129 @@
             this.isOpen = !this.isOpen;
 
             if (this.isOpen) {
-                chatWindow.style.display = 'flex';
+                // Open in fullscreen by default (on desktop only)
+                if (!this.isMobileDevice()) {
+                    chatWindow.style.display = 'flex';
+                    // Set fullscreen state
+                    this.isFullscreen = true;
+                    chatWindow.classList.add('chatbot-fullscreen');
+                    widget.classList.add('chatbot-fullscreen-active');
+                    document.body.style.overflow = 'hidden';
 
-                // Ensure header is visible
-                const header = chatWindow.querySelector('.chatbot-header');
-                if (header) {
-                    header.style.display = 'flex';
-                    header.style.visibility = 'visible';
-                    header.style.opacity = '1';
-
-                    // Open in fullscreen by default (on desktop only)
-                    if (!this.isMobileDevice()) {
-                        // Set fullscreen state
-                        this.isFullscreen = true;
-                        chatWindow.classList.add('chatbot-fullscreen');
-                        widget.classList.add('chatbot-fullscreen-active');
-                        document.body.style.overflow = 'hidden';
-
-                        // Update fullscreen button icon to minimize
-                        const fullscreenBtn = document.getElementById('chatbot-fullscreen');
-                        if (fullscreenBtn) {
-                            fullscreenBtn.innerHTML = `
+                    // Update fullscreen button icon to minimize
+                    const fullscreenBtn = document.getElementById('chatbot-fullscreen');
+                    if (fullscreenBtn) {
+                        fullscreenBtn.innerHTML = `
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"></path>
                             </svg>
                         `;
-                            fullscreenBtn.setAttribute('aria-label', 'Minimize');
-                        }
+                        fullscreenBtn.setAttribute('aria-label', 'Minimize');
+                    }
 
-                        // Ensure all fullscreen elements are visible
-                        const header = chatWindow.querySelector('.chatbot-header');
-                        if (header) {
-                            header.style.display = 'flex';
-                            header.style.visibility = 'visible';
-                            header.style.opacity = '1';
-                        }
-                    } else {
-                        // Mobile - ensure header is visible
-                        const header = chatWindow.querySelector('.chatbot-header');
-                        if (header) {
-                            header.style.display = 'flex';
-                            header.style.visibility = 'visible';
-                            header.style.opacity = '1';
-                        }
+                    // Ensure all fullscreen elements are visible
+                    const header = chatWindow.querySelector('.chatbot-header');
+                    if (header) {
+                        header.style.display = 'flex';
+                        header.style.visibility = 'visible';
+                        header.style.opacity = '1';
+                    }
+                } else {
+                    // Mobile - fullscreen setup
+                    // IMPORTANT: Add chatbot-open class FIRST to trigger CSS rules
+                    widget.classList.add('chatbot-open');
+
+                    // Add chatbot-open-mobile class to body to hide site content
+                    document.body.classList.add('chatbot-open-mobile');
+                    document.body.style.overflow = 'hidden';
+
+                    // Ensure widget covers full screen
+                    widget.style.position = 'fixed';
+                    widget.style.top = '0';
+                    widget.style.left = '0';
+                    widget.style.right = '0';
+                    widget.style.bottom = '0';
+                    widget.style.width = '100vw';
+                    widget.style.height = '100vh';
+                    widget.style.margin = '0';
+                    widget.style.padding = '0';
+                    widget.style.zIndex = '99999999';
+                    widget.style.backgroundColor = 'var(--chatbot-bg-color)';
+
+                    // Ensure window is fullscreen - use flex display
+                    chatWindow.style.display = 'flex';
+                    chatWindow.style.visibility = 'visible';
+                    chatWindow.style.opacity = '1';
+                    chatWindow.style.position = 'fixed';
+                    chatWindow.style.top = '0';
+                    chatWindow.style.left = '0';
+                    chatWindow.style.right = '0';
+                    chatWindow.style.bottom = '0';
+                    chatWindow.style.width = '100vw';
+                    chatWindow.style.height = '100vh';
+                    chatWindow.style.maxWidth = '100vw';
+                    chatWindow.style.maxHeight = '100vh';
+                    chatWindow.style.minWidth = '100vw';
+                    chatWindow.style.minHeight = '100vh';
+                    chatWindow.style.margin = '0';
+                    chatWindow.style.padding = '0';
+                    chatWindow.style.borderRadius = '0';
+                    chatWindow.style.transform = 'none';
+                    chatWindow.style.zIndex = '99999999';
+                    chatWindow.classList.remove('chatbot-fullscreen'); // Remove desktop fullscreen class
+
+                    // Show welcome screen when opening on mobile
+                    this.showWelcomeScreen();
+
+                    // Ensure header is visible
+                    const header = chatWindow.querySelector('.chatbot-header');
+                    if (header) {
+                        header.style.display = 'flex';
+                        header.style.visibility = 'visible';
+                        header.style.opacity = '1';
+                        header.style.width = '100%';
+                        header.style.margin = '0';
+                        header.style.padding = '12px 16px';
+                        header.style.paddingTop = 'calc(12px + env(safe-area-inset-top))';
+                        header.style.boxSizing = 'border-box';
                     }
                 }
 
                 // On mobile, ensure input and send button are visible and functional
                 if (this.isMobileDevice()) {
                     const inputContainer = document.querySelector('.chatbot-input-container');
+                    const inputWrapper = document.querySelector('.chatbot-input-wrapper');
                     const input = document.getElementById('chatbot-input');
                     const sendBtn = document.getElementById('chatbot-send');
 
                     if (inputContainer) {
                         inputContainer.style.display = 'flex';
+                        inputContainer.style.flexDirection = 'column';
                         inputContainer.style.visibility = 'visible';
                         inputContainer.style.opacity = '1';
+                        inputContainer.style.pointerEvents = 'auto';
+                        inputContainer.style.width = '100%';
+                        inputContainer.style.margin = '0';
+                        inputContainer.style.padding = '16px';
+                        inputContainer.style.paddingBottom = 'calc(16px + env(safe-area-inset-bottom))';
+                        inputContainer.style.boxSizing = 'border-box';
+                        inputContainer.style.flexShrink = '0';
+                    }
+
+                    if (inputWrapper) {
+                        inputWrapper.style.display = 'flex';
+                        inputWrapper.style.position = 'relative';
+                        inputWrapper.style.alignItems = 'flex-end';
+                        inputWrapper.style.width = '100%';
+                        inputWrapper.style.maxWidth = '100%';
                     }
 
                     if (input) {
                         input.style.display = 'block';
                         input.style.visibility = 'visible';
                         input.style.opacity = '1';
+                        input.style.pointerEvents = 'auto';
+                        input.style.width = '100%';
                         // Small delay to ensure window is visible before focusing
                         setTimeout(() => {
                             input.focus();
@@ -676,6 +942,19 @@
                         sendBtn.style.display = 'flex';
                         sendBtn.style.visibility = 'visible';
                         sendBtn.style.opacity = '1';
+                        sendBtn.style.pointerEvents = 'auto';
+                        sendBtn.style.touchAction = 'manipulation';
+                        // Ensure button is clickable
+                        sendBtn.style.zIndex = '10';
+                    }
+
+                    // Ensure messages container is properly sized
+                    const messagesContainer = document.getElementById('chatbot-messages');
+                    if (messagesContainer) {
+                        messagesContainer.style.flex = '1';
+                        messagesContainer.style.minHeight = '0';
+                        messagesContainer.style.width = '100%';
+                        messagesContainer.style.boxSizing = 'border-box';
                     }
                 } else {
                     // Desktop - focus input
@@ -692,7 +971,6 @@
             } else {
                 chatWindow.style.display = 'none';
                 widget.classList.remove('chatbot-open');
-
 
                 // Reset fullscreen state when closing (desktop)
                 if (!this.isMobileDevice()) {
@@ -717,6 +995,40 @@
                 if (this.isMobileDevice()) {
                     chatWindow.classList.remove('chatbot-fullscreen');
                     this.isFullscreen = false;
+
+                    // Hide window completely
+                    chatWindow.style.display = 'none';
+                    chatWindow.style.visibility = 'hidden';
+                    chatWindow.style.opacity = '0';
+
+                    // Reset widget styles
+                    widget.style.position = '';
+                    widget.style.top = '';
+                    widget.style.left = '';
+                    widget.style.right = '';
+                    widget.style.bottom = '';
+                    widget.style.width = '';
+                    widget.style.height = '';
+                    widget.style.margin = '';
+                    widget.style.padding = '';
+                    widget.style.backgroundColor = '';
+
+                    // Reset window styles
+                    chatWindow.style.position = '';
+                    chatWindow.style.top = '';
+                    chatWindow.style.left = '';
+                    chatWindow.style.right = '';
+                    chatWindow.style.bottom = '';
+                    chatWindow.style.width = '';
+                    chatWindow.style.height = '';
+                    chatWindow.style.maxWidth = '';
+                    chatWindow.style.maxHeight = '';
+                    chatWindow.style.minWidth = '';
+                    chatWindow.style.minHeight = '';
+                    chatWindow.style.margin = '';
+                    chatWindow.style.padding = '';
+                    chatWindow.style.borderRadius = '';
+                    chatWindow.style.transform = '';
 
                     // Show toggle button again
                     if (toggleBtn) {
@@ -774,93 +1086,176 @@
 
             let messageHTML = '';
 
-            // Add sources FIRST (like Streamlit) if available
-            if (sources && sources.length > 0) {
-                messageHTML += '<div class="chatbot-sources"><strong>Retrieved sources:</strong><ol>';
-                sources.forEach((source, index) => {
-                    const docName = source.document || 'Unknown source';
-                    // Extract just the filename if it's a full path
-                    const displayName = docName.split('/').pop().replace('.md', '') || docName;
-                    messageHTML += `<li>${displayName}`;
-                    if (source.score && source.score !== 'N/A') {
-                        messageHTML += ` <span class="chatbot-score">(score: ${source.score})</span>`;
-                    }
-                    messageHTML += `</li>`;
-                });
-                messageHTML += '</ol></div>';
-            }
+            // Sources removed - not displaying retrieved sources anymore
+            // if (sources && sources.length > 0) {
+            //     messageHTML += '<div class="chatbot-sources"><strong>Retrieved sources:</strong><ol>';
+            //     sources.forEach((source, index) => {
+            //         const docName = source.document || 'Unknown source';
+            //         const displayName = docName.split('/').pop().replace('.md', '') || docName;
+            //         messageHTML += `<li>${displayName}`;
+            //         if (source.score && source.score !== 'N/A') {
+            //             messageHTML += ` <span class="chatbot-score">(score: ${source.score})</span>`;
+            //         }
+            //         messageHTML += `</li>`;
+            //     });
+            //     messageHTML += '</ol></div>';
+            // }
 
             // Then add the answer content (like Streamlit)
             messageHTML += `<div class="chatbot-message-content">${this.formatMessage(content)}</div>`;
 
-            // Add images if available - create slider
-            if (images && Array.isArray(images) && images.length > 0) {
-                console.log('Creating image slider with', images.length, 'images');
-                console.log('API URL:', this.apiUrl);
+            // Add images if available - create horizontal gallery
+            // Handle both array format (single cottage) and dict format (multiple cottages grouped)
+            if (images) {
+                // Check if images is a dictionary (grouped by cottage)
+                if (images && typeof images === 'object' && !Array.isArray(images)) {
+                    // Grouped by cottage - create separate gallery for each cottage
+                    console.log('Creating grouped image galleries for cottages:', Object.keys(images));
 
-                const sliderId = `chatbot-slider-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-                messageHTML += `<div class="chatbot-image-slider" id="${sliderId}">`;
-                messageHTML += '<div class="chatbot-slider-container">';
-                images.forEach((imgUrl, index) => {
-                    if (!imgUrl) {
-                        console.warn(`Image URL at index ${index} is empty`);
-                        return;
-                    }
-
-                    // Ensure URL is properly formatted
-                    let fullUrl = imgUrl;
-
-                    // If it's already a full URL, use it as is
-                    if (imgUrl.startsWith('http://') || imgUrl.startsWith('https://')) {
-                        fullUrl = imgUrl;
-                    }
-                    // If it starts with /, it's a relative path from API base
-                    else if (imgUrl.startsWith('/')) {
-                        // Remove trailing slash from apiUrl if present, then add the image path
-                        const baseUrl = this.apiUrl.endsWith('/') ? this.apiUrl.slice(0, -1) : this.apiUrl;
-                        fullUrl = `${baseUrl}${imgUrl}`;
-                    }
-                    // Otherwise, treat as relative and add to API base
-                    else {
-                        const baseUrl = this.apiUrl.endsWith('/') ? this.apiUrl : `${this.apiUrl}/`;
-                        fullUrl = `${baseUrl}${imgUrl}`;
-                    }
-
-                    console.log(`Image [${index}]: Original="${imgUrl}", Full="${fullUrl}"`);
-
-                    messageHTML += `<div class="chatbot-slide ${index === 0 ? 'active' : ''}">`;
-                    messageHTML += `<img src="${fullUrl}" alt="Cottage image ${index + 1}" class="chatbot-slider-image" onload="console.log('✅ Image loaded successfully:', '${fullUrl}'); this.style.opacity='1';" onerror="console.error('❌ Failed to load image:', '${fullUrl}', 'Status:', this.naturalWidth, 'x', this.naturalHeight); const parent = this.closest('.chatbot-slide'); if (parent) { parent.innerHTML='<div style=\\'display:flex;align-items:center;justify-content:center;height:100%;color:#999;\\'>Image not available</div>'; }" loading="lazy" style="opacity:0;transition:opacity 0.3s;" />`;
-                    messageHTML += '</div>';
-                });
-                messageHTML += '</div>'; // slider-container
-
-                // Navigation controls
-                if (images.length > 1) {
-                    messageHTML += '<button class="chatbot-slider-prev" aria-label="Previous image">‹</button>';
-                    messageHTML += '<button class="chatbot-slider-next" aria-label="Next image">›</button>';
-                    messageHTML += '<div class="chatbot-slider-dots">';
-                    images.forEach((_, index) => {
-                        messageHTML += `<span class="chatbot-slider-dot ${index === 0 ? 'active' : ''}" data-slide="${index}" aria-label="Go to image ${index + 1}"></span>`;
+                    // Sort cottage numbers to display in order (7, 9, 11)
+                    const cottageNumbers = Object.keys(images).sort((a, b) => {
+                        const numA = parseInt(a);
+                        const numB = parseInt(b);
+                        return numA - numB;
                     });
-                    messageHTML += '</div>'; // slider-dots
+
+                    cottageNumbers.forEach((cottageNum) => {
+                        const cottageImages = images[cottageNum];
+                        if (cottageImages && Array.isArray(cottageImages) && cottageImages.length > 0) {
+                            messageHTML += `<div class="chatbot-cottage-images-group">`;
+                            messageHTML += `<h4 class="chatbot-cottage-title">Cottage ${cottageNum}</h4>`;
+                            messageHTML += '<div class="chatbot-image-gallery">';
+
+                            cottageImages.forEach((imgUrl, index) => {
+                                if (!imgUrl) {
+                                    console.warn(`Image URL at index ${index} is empty for Cottage ${cottageNum}`);
+                                    return;
+                                }
+
+                                // Ensure URL is properly formatted
+                                let fullUrl = imgUrl;
+
+                                // If it's already a full URL, use it as is
+                                if (imgUrl.startsWith('http://') || imgUrl.startsWith('https://')) {
+                                    fullUrl = imgUrl;
+                                }
+                                // If it starts with /, it's a relative path from API base
+                                else if (imgUrl.startsWith('/')) {
+                                    const baseUrl = this.apiUrl.endsWith('/') ? this.apiUrl.slice(0, -1) : this.apiUrl;
+                                    fullUrl = `${baseUrl}${imgUrl}`;
+                                }
+                                // Otherwise, treat as relative and add to API base
+                                else {
+                                    const baseUrl = this.apiUrl.endsWith('/') ? this.apiUrl : `${this.apiUrl}/`;
+                                    fullUrl = `${baseUrl}${imgUrl}`;
+                                }
+
+                                messageHTML += `<div class="chatbot-image-wrapper">
+                                    <div class="chatbot-image-loader">
+                                        <div class="chatbot-spinner"></div>
+                                    </div>
+                                    <img src="${fullUrl}" alt="Cottage ${cottageNum} image ${index + 1}" class="chatbot-cottage-image" loading="eager" onerror="this.style.display='none';" onload="this.parentElement.querySelector('.chatbot-image-loader').style.display='none';" />
+                                </div>`;
+                            });
+
+                            messageHTML += '</div>'; // chatbot-image-gallery
+                            messageHTML += '</div>'; // chatbot-cottage-images-group
+                        }
+                    });
+                } else if (Array.isArray(images) && images.length > 0) {
+                    // Single array format (backward compatibility)
+                    console.log('Creating image gallery with', images.length, 'images');
+                    console.log('API URL:', this.apiUrl);
+
+                    messageHTML += '<div class="chatbot-image-gallery">';
+                    images.forEach((imgUrl, index) => {
+                        if (!imgUrl) {
+                            console.warn(`Image URL at index ${index} is empty`);
+                            return;
+                        }
+
+                        // Ensure URL is properly formatted
+                        let fullUrl = imgUrl;
+
+                        // If it's already a full URL, use it as is
+                        if (imgUrl.startsWith('http://') || imgUrl.startsWith('https://')) {
+                            fullUrl = imgUrl;
+                        }
+                        // If it starts with /, it's a relative path from API base
+                        else if (imgUrl.startsWith('/')) {
+                            // Remove trailing slash from apiUrl if present, then add the image path
+                            const baseUrl = this.apiUrl.endsWith('/') ? this.apiUrl.slice(0, -1) : this.apiUrl;
+                            fullUrl = `${baseUrl}${imgUrl}`;
+                        }
+                        // Otherwise, treat as relative and add to API base
+                        else {
+                            const baseUrl = this.apiUrl.endsWith('/') ? this.apiUrl : `${this.apiUrl}/`;
+                            fullUrl = `${baseUrl}${imgUrl}`;
+                        }
+
+                        console.log(`Image [${index}]: Original="${imgUrl}", Full="${fullUrl}"`);
+
+                        messageHTML += `<div class="chatbot-image-wrapper">
+                            <div class="chatbot-image-loader">
+                                <div class="chatbot-spinner"></div>
+                            </div>
+                            <img src="${fullUrl}" alt="Cottage image ${index + 1}" class="chatbot-cottage-image" loading="eager" onerror="this.style.display='none';" onload="this.parentElement.querySelector('.chatbot-image-loader').style.display='none';" />
+                        </div>`;
+                    });
+                    messageHTML += '</div>'; // chatbot-image-gallery
                 }
-                messageHTML += '</div>'; // chatbot-image-slider
             }
 
             messageDiv.innerHTML = messageHTML;
             messagesContainer.appendChild(messageDiv);
             messagesContainer.scrollTop = messagesContainer.scrollHeight;
 
-            // Initialize slider if images were added
-            if (images && images.length > 0) {
-                const slider = messageDiv.querySelector('.chatbot-image-slider');
-                if (slider && slider.id) {
-                    // Use setTimeout to ensure DOM is ready
-                    setTimeout(() => {
-                        this.initImageSlider(slider.id);
-                    }, 100);
-                }
-            }
+            // Add click handlers to images for fullscreen viewing
+            this.attachImageClickHandlers(messageDiv);
+
+            // Enable touch scrolling for image galleries on all devices
+            setTimeout(() => {
+                const galleries = messageDiv.querySelectorAll('.chatbot-image-gallery');
+                galleries.forEach(gallery => {
+                    // Ensure touch scrolling works on mobile and desktop
+                    gallery.style.webkitOverflowScrolling = 'touch';
+                    gallery.style.touchAction = 'pan-x';
+                    gallery.style.overscrollBehaviorX = 'contain';
+                    gallery.style.overflowX = 'auto';
+                    gallery.style.overflowY = 'hidden';
+
+                    // Add touch event listeners for better mobile support
+                    let touchStartX = 0;
+                    let touchStartY = 0;
+                    let isScrolling = false;
+
+                    gallery.addEventListener('touchstart', (e) => {
+                        touchStartX = e.touches[0].clientX;
+                        touchStartY = e.touches[0].clientY;
+                        isScrolling = false;
+                    }, { passive: true });
+
+                    gallery.addEventListener('touchmove', (e) => {
+                        if (!touchStartX || !touchStartY) return;
+
+                        const touchX = e.touches[0].clientX;
+                        const touchY = e.touches[0].clientY;
+                        const diffX = Math.abs(touchX - touchStartX);
+                        const diffY = Math.abs(touchY - touchStartY);
+
+                        // Determine if user is scrolling horizontally
+                        if (diffX > diffY && diffX > 10) {
+                            isScrolling = true;
+                        }
+                    }, { passive: true });
+
+                    gallery.addEventListener('touchend', () => {
+                        touchStartX = 0;
+                        touchStartY = 0;
+                        isScrolling = false;
+                    }, { passive: true });
+                });
+            }, 100);
 
             this.messages.push({ role, content });
         }
@@ -966,7 +1361,7 @@
 
         formatMessage(text) {
             // Simple markdown-like formatting
-            return text
+            let formatted = text
                 .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
                 .replace(/\*(.*?)\*/g, '<em>$1</em>')
                 .replace(/\n/g, '<br>')
@@ -974,8 +1369,44 @@
                 .replace(/❌/g, '❌')
                 .replace(/👋/g, '👋')
                 .replace(/🏡/g, '🏡');
-        }
 
+            // Format links with icons
+            // Pattern: Location: [text](url) or Location: text (url)
+            formatted = formatted.replace(/Location:\s*([^\n<]+?)\s*(?:\(([^)]+)\)|\[([^\]]+)\]\(([^)]+)\))/gi, (match, text, url1, text2, url2) => {
+                const linkText = text2 || text.trim();
+                const linkUrl = url2 || url1 || text.trim();
+                return `<div class="chatbot-link-item">
+                    <span class="chatbot-link-icon">📍</span>
+                    <span class="chatbot-link-label">Location:</span>
+                    <a href="${linkUrl}" target="_blank" rel="noopener noreferrer" class="chatbot-link">${linkText}</a>
+                </div>`;
+            });
+
+            // Pattern: More Info: [text](url) or More Info: text (url) or View property details
+            formatted = formatted.replace(/(?:More Info|View property details|View on|View|Details):\s*([^\n<]+?)\s*(?:\(([^)]+)\)|\[([^\]]+)\]\(([^)]+)\))/gi, (match, text, url1, text2, url2) => {
+                const linkText = text2 || text.trim();
+                const linkUrl = url2 || url1 || text.trim();
+                return `<div class="chatbot-link-item">
+                    <span class="chatbot-link-icon">🔗</span>
+                    <span class="chatbot-link-label">More Info:</span>
+                    <a href="${linkUrl}" target="_blank" rel="noopener noreferrer" class="chatbot-link">${linkText}</a>
+                </div>`;
+            });
+
+            // Pattern: Any URL (http/https) not already in a link
+            formatted = formatted.replace(/(?<!href=["'])(?<!<a[^>]*>)(https?:\/\/[^\s<>"']+)/gi, (match, url) => {
+                // Check if it's already inside a link tag
+                if (match.includes('<a') || match.includes('</a>')) {
+                    return match;
+                }
+                return `<div class="chatbot-link-item">
+                    <span class="chatbot-link-icon">🔗</span>
+                    <a href="${url}" target="_blank" rel="noopener noreferrer" class="chatbot-link">${url}</a>
+                </div>`;
+            });
+
+            return formatted;
+        }
 
         renderFollowUpActions(messageDiv, followUpActions) {
             if (!followUpActions) return;
@@ -984,28 +1415,8 @@
             const actionsContainer = document.createElement('div');
             actionsContainer.className = 'chatbot-follow-up-actions';
 
-            // Add quick action buttons
-            if (followUpActions.quick_actions && followUpActions.quick_actions.length > 0) {
-                const quickActionsDiv = document.createElement('div');
-                quickActionsDiv.className = 'chatbot-quick-actions';
-
-                followUpActions.quick_actions.forEach(action => {
-                    const button = document.createElement('button');
-                    button.className = 'chatbot-quick-action-btn';
-                    button.textContent = action.text;
-                    button.setAttribute('data-action', action.action);
-                    button.setAttribute('type', 'button');
-
-                    // Handle button click
-                    button.addEventListener('click', () => {
-                        this.handleQuickAction(action);
-                    });
-
-                    quickActionsDiv.appendChild(button);
-                });
-
-                actionsContainer.appendChild(quickActionsDiv);
-            }
+            // Skip quick action buttons in widget (removed per user request)
+            // Quick action buttons are not shown in the widget
 
             // Add suggestion chips
             if (followUpActions.suggestions && followUpActions.suggestions.length > 0) {
@@ -1059,7 +1470,8 @@
             const loadingDiv = document.createElement('div');
             loadingDiv.id = 'chatbot-loading';
             loadingDiv.className = 'chatbot-message chatbot-message-assistant chatbot-loading';
-            loadingDiv.innerHTML = '<div class="chatbot-message-content">Thinking...</div>';
+            // Show typing indicator instead of "Thinking..." text
+            loadingDiv.innerHTML = '<div class="chatbot-message-content"><div class="chatbot-typing-indicator"><span class="typing-dots"><span></span><span></span><span></span></span></div></div>';
             messagesContainer.appendChild(loadingDiv);
             messagesContainer.scrollTop = messagesContainer.scrollHeight;
             this.isLoading = true;
@@ -1073,127 +1485,30 @@
             this.isLoading = false;
         }
 
-        showListeningMessage() {
-            // Remove any existing listening message
-            this.hideListeningMessage();
+        showVoiceStatus(message, type = 'info') {
+            // Remove any existing voice status message
+            const existingStatus = document.getElementById('chatbot-voice-status');
+            if (existingStatus) {
+                existingStatus.remove();
+            }
 
             const messagesContainer = document.getElementById('chatbot-messages');
-            const listeningDiv = document.createElement('div');
-            listeningDiv.id = 'chatbot-listening';
-            listeningDiv.className = 'chatbot-message chatbot-message-assistant chatbot-listening';
-            listeningDiv.innerHTML = `
-                <div class="chatbot-message-content">
-                    <div>🎤 Listening...</div>
-                    <div id="chatbot-realtime-transcript" style="margin-top: 8px; color: #666; font-style: italic; min-height: 20px;"></div>
-                </div>
-            `;
-            messagesContainer.appendChild(listeningDiv);
+            const statusDiv = document.createElement('div');
+            statusDiv.id = 'chatbot-voice-status';
+            statusDiv.className = `chatbot-message chatbot-message-assistant chatbot-voice-status ${type}`;
+
+            const icon = type === 'processing' ? '🎤' : type === 'detected' ? '✅' : type === 'received' ? '📥' : 'ℹ️';
+            statusDiv.innerHTML = `<div class="chatbot-message-content"><span class="chatbot-voice-status-icon">${icon}</span> <span class="chatbot-voice-status-text">${message}</span></div>`;
+
+            messagesContainer.appendChild(statusDiv);
             messagesContainer.scrollTop = messagesContainer.scrollHeight;
         }
 
-        hideListeningMessage() {
-            const listening = document.getElementById('chatbot-listening');
-            if (listening) {
-                listening.remove();
+        hideVoiceStatus() {
+            const status = document.getElementById('chatbot-voice-status');
+            if (status) {
+                status.remove();
             }
-        }
-
-        updateRealTimeTranscript(text) {
-            const transcriptDiv = document.getElementById('chatbot-realtime-transcript');
-            if (transcriptDiv) {
-                if (text && text.trim()) {
-                    transcriptDiv.textContent = text;
-                    transcriptDiv.style.color = '#333';
-                } else {
-                    transcriptDiv.textContent = '';
-                }
-            }
-        }
-
-        clearRealTimeTranscript() {
-            this.realTimeTranscript = '';
-            this.interimTranscript = '';
-            this.updateRealTimeTranscript('');
-        }
-
-        initSpeechRecognition() {
-            // Check if browser supports Web Speech API
-            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-            if (!SpeechRecognition) {
-                console.log('⚠️ Web Speech API not supported in this browser');
-                return;
-            }
-
-            try {
-                this.speechRecognition = new SpeechRecognition();
-                this.speechRecognition.continuous = true; // Keep listening continuously
-                this.speechRecognition.interimResults = true; // Get interim results for real-time display
-                this.speechRecognition.lang = 'en-US'; // Set language
-
-                // Handle results
-                this.speechRecognition.onresult = (event) => {
-                    if (!this.isRecording || this.isWaitingForResponse) {
-                        return;
-                    }
-
-                    let interimTranscript = '';
-                    let finalTranscript = '';
-
-                    // Process all results
-                    for (let i = event.resultIndex; i < event.results.length; i++) {
-                        const transcript = event.results[i][0].transcript;
-                        if (event.results[i].isFinal) {
-                            finalTranscript += transcript + ' ';
-                        } else {
-                            interimTranscript += transcript;
-                        }
-                    }
-
-                    // Update real-time transcript display
-                    if (finalTranscript) {
-                        this.realTimeTranscript += finalTranscript;
-                        this.interimTranscript = '';
-                    } else {
-                        this.interimTranscript = interimTranscript;
-                    }
-
-                    // Display combined transcript
-                    const displayText = this.realTimeTranscript + this.interimTranscript;
-                    this.updateRealTimeTranscript(displayText);
-                };
-
-                // Handle errors
-                this.speechRecognition.onerror = (event) => {
-                    console.error('Speech recognition error:', event.error);
-                    // Don't stop recording on error, just log it
-                };
-
-                // Handle end (restart if still recording)
-                this.speechRecognition.onend = () => {
-                    if (this.isRecording && !this.isWaitingForResponse) {
-                        // Restart recognition if still recording
-                        try {
-                            this.speechRecognition.start();
-                        } catch (e) {
-                            // Already started or error, ignore
-                        }
-                    }
-                };
-
-                // Start recognition
-                this.speechRecognition.start();
-                console.log('✅ Real-time speech recognition started');
-            } catch (error) {
-                console.error('Error initializing speech recognition:', error);
-            }
-        }
-
-        showThinkingMessage() {
-            // Hide listening message if it exists
-            this.hideListeningMessage();
-
-            // Show thinking message (reuse existing showLoading)
-            this.showLoading();
         }
 
         showSearching(message = 'Searching...') {
@@ -1231,6 +1546,289 @@
             if (searchingDiv) {
                 searchingDiv.remove();
             }
+        }
+
+        attachImageClickHandlers(messageDiv) {
+            if (!messageDiv) return;
+
+            // Wait a bit for images to be in DOM
+            setTimeout(() => {
+                const images = messageDiv.querySelectorAll('.chatbot-cottage-image');
+                if (images.length === 0) {
+                    console.log('No images found in messageDiv');
+                    return;
+                }
+
+                console.log(`Found ${images.length} images, attaching click handlers`);
+
+                // Collect all images from the same message (for navigation)
+                const imageArray = Array.from(images);
+
+                imageArray.forEach((img, index) => {
+                    img.style.cursor = 'pointer';
+
+                    // Remove any existing click handlers by cloning
+                    const newImg = img.cloneNode(true);
+                    if (img.parentNode) {
+                        img.parentNode.replaceChild(newImg, img);
+                    }
+
+                    newImg.style.cursor = 'pointer';
+                    newImg.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        console.log('Image clicked:', newImg.src, 'Index:', index);
+
+                        // Get all image sources from the array
+                        const allImageSrcs = imageArray.map(i => {
+                            const src = i.src || (typeof i === 'string' ? i : null);
+                            return src;
+                        }).filter(Boolean);
+
+                        this.openImageFullscreen(newImg.src, allImageSrcs, index);
+                    });
+                });
+            }, 100);
+        }
+
+        openImageFullscreen(imageSrc, imageArray, currentIndex) {
+            console.log('Opening fullscreen:', imageSrc, 'Array length:', imageArray.length, 'Index:', currentIndex);
+
+            // Get widget elements
+            const chatWindow = document.getElementById('chatbot-window');
+            const messagesContainer = document.getElementById('chatbot-messages');
+
+            if (!chatWindow) {
+                console.error('Chatbot window not found!');
+                return;
+            }
+
+            // Extract src from image elements if they're DOM elements
+            const imageSrcs = imageArray.map(img => {
+                if (typeof img === 'string') return img;
+                return img.src || img;
+            });
+
+            console.log('Image sources:', imageSrcs);
+
+            // Get widget container
+            const widget = document.getElementById('chatbot-widget');
+
+            // Store original widget state
+            const originalWindowStyle = {
+                position: chatWindow.style.position || '',
+                top: chatWindow.style.top || '',
+                left: chatWindow.style.left || '',
+                right: chatWindow.style.right || '',
+                bottom: chatWindow.style.bottom || '',
+                width: chatWindow.style.width || '',
+                height: chatWindow.style.height || '',
+                maxWidth: chatWindow.style.maxWidth || '',
+                maxHeight: chatWindow.style.maxHeight || '',
+                borderRadius: chatWindow.style.borderRadius || '',
+                zIndex: chatWindow.style.zIndex || ''
+            };
+
+            // Store original widget class state
+            const hadFullscreenClass = widget ? widget.classList.contains('chatbot-fullscreen-active') : false;
+
+            // Ensure chat window has relative positioning for absolute overlay
+            const originalChatWindowPosition = chatWindow.style.position || '';
+            if (!originalChatWindowPosition || originalChatWindowPosition === 'static') {
+                chatWindow.style.position = 'relative';
+            }
+
+            // Create fullscreen overlay (absolute within chat window, not viewport)
+            const overlay = document.createElement('div');
+            overlay.className = 'chatbot-image-fullscreen-overlay';
+            overlay.innerHTML = `
+                <div class="chatbot-image-fullscreen-container">
+                    <button class="chatbot-image-fullscreen-close" aria-label="Close" title="Close (Esc)">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                            <line x1="18" y1="6" x2="6" y2="18"></line>
+                            <line x1="6" y1="6" x2="18" y2="18"></line>
+                        </svg>
+                    </button>
+                    ${imageSrcs.length > 1 ? `
+                        <button class="chatbot-image-fullscreen-prev" aria-label="Previous" title="Previous (←)">
+                            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                                <polyline points="15 18 9 12 15 6"></polyline>
+                            </svg>
+                        </button>
+                        <button class="chatbot-image-fullscreen-next" aria-label="Next" title="Next (→)">
+                            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                                <polyline points="9 18 15 12 9 6"></polyline>
+                            </svg>
+                        </button>
+                    ` : ''}
+                    <div class="chatbot-image-fullscreen-content">
+                        <img src="${imageSrc}" alt="Fullscreen image" class="chatbot-image-fullscreen-img" />
+                        ${imageSrcs.length > 1 ? `
+                            <div class="chatbot-image-fullscreen-counter">
+                                ${currentIndex + 1} / ${imageSrcs.length}
+                            </div>
+                        ` : ''}
+                    </div>
+                </div>
+            `;
+
+            // Overlay styles (absolute within chat window, covers entire widget)
+            overlay.style.cssText = `
+                position: absolute !important;
+                top: 0 !important;
+                left: 0 !important;
+                width: 100% !important;
+                height: 100% !important;
+                background-color: rgba(0, 0, 0, 0.95) !important;
+                z-index: 100000000 !important;
+                display: flex !important;
+                align-items: center !important;
+                justify-content: center !important;
+                opacity: 0 !important;
+                transition: opacity 0.3s ease !important;
+                cursor: pointer !important;
+                visibility: visible !important;
+            `;
+
+            // Store original state for restoration
+            overlay._originalWindowStyle = originalWindowStyle;
+            overlay._originalChatWindowPosition = originalChatWindowPosition;
+            overlay._chatWindow = chatWindow;
+            overlay._messagesContainer = messagesContainer;
+            overlay._hadFullscreenClass = hadFullscreenClass;
+            overlay._widget = widget;
+
+            // Append to chat window (absolute positioning relative to widget)
+            chatWindow.appendChild(overlay);
+            console.log('Overlay added to chat window');
+
+            // Close button
+            const closeBtn = overlay.querySelector('.chatbot-image-fullscreen-close');
+            if (closeBtn) {
+                closeBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    console.log('Close button clicked');
+                    this.closeImageFullscreen(overlay);
+                });
+            } else {
+                console.error('Close button not found!');
+            }
+
+            // Close on overlay click (but not on image or buttons)
+            overlay.addEventListener('click', (e) => {
+                if (e.target === overlay || e.target.classList.contains('chatbot-image-fullscreen-container')) {
+                    console.log('Overlay clicked, closing');
+                    this.closeImageFullscreen(overlay);
+                }
+            });
+
+            // Close on Escape key
+            const escapeHandler = (e) => {
+                if (e.key === 'Escape') {
+                    console.log('Escape pressed, closing');
+                    this.closeImageFullscreen(overlay);
+                    document.removeEventListener('keydown', escapeHandler);
+                }
+            };
+            document.addEventListener('keydown', escapeHandler);
+            overlay._escapeHandler = escapeHandler;
+
+            // Navigation (if multiple images)
+            if (imageSrcs.length > 1) {
+                let currentIdx = currentIndex;
+                const fullscreenImg = overlay.querySelector('.chatbot-image-fullscreen-img');
+                const counter = overlay.querySelector('.chatbot-image-fullscreen-counter');
+
+                const updateImage = (newIndex) => {
+                    currentIdx = newIndex;
+                    if (currentIdx < 0) currentIdx = imageSrcs.length - 1;
+                    if (currentIdx >= imageSrcs.length) currentIdx = 0;
+
+                    if (fullscreenImg && imageSrcs[currentIdx]) {
+                        fullscreenImg.src = imageSrcs[currentIdx];
+                    }
+                    if (counter) {
+                        counter.textContent = `${currentIdx + 1} / ${imageSrcs.length}`;
+                    }
+                };
+
+                const prevBtn = overlay.querySelector('.chatbot-image-fullscreen-prev');
+                const nextBtn = overlay.querySelector('.chatbot-image-fullscreen-next');
+
+                prevBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    updateImage(currentIdx - 1);
+                });
+
+                nextBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    updateImage(currentIdx + 1);
+                });
+
+                // Keyboard navigation
+                const keyHandler = (e) => {
+                    if (e.key === 'ArrowLeft') {
+                        e.preventDefault();
+                        updateImage(currentIdx - 1);
+                    } else if (e.key === 'ArrowRight') {
+                        e.preventDefault();
+                        updateImage(currentIdx + 1);
+                    }
+                };
+                document.addEventListener('keydown', keyHandler);
+
+                // Store handler for cleanup
+                overlay._keyHandler = keyHandler;
+            }
+
+            // Fade in animation
+            setTimeout(() => {
+                overlay.classList.add('active');
+                overlay.style.opacity = '1';
+                console.log('Overlay should be visible now');
+                console.log('Overlay element:', overlay);
+                console.log('Overlay computed display:', window.getComputedStyle(overlay).display);
+                console.log('Overlay computed z-index:', window.getComputedStyle(overlay).zIndex);
+                console.log('Overlay computed opacity:', window.getComputedStyle(overlay).opacity);
+                console.log('Overlay computed visibility:', window.getComputedStyle(overlay).visibility);
+            }, 10);
+        }
+
+        closeImageFullscreen(overlay) {
+            overlay.classList.remove('active');
+            overlay.style.opacity = '0';
+
+            setTimeout(() => {
+                // Remove event listeners
+                if (overlay._keyHandler) {
+                    document.removeEventListener('keydown', overlay._keyHandler);
+                }
+                if (overlay._escapeHandler) {
+                    document.removeEventListener('keydown', overlay._escapeHandler);
+                }
+
+                // Restore chat window position if we changed it
+                if (overlay._chatWindow && overlay._originalChatWindowPosition !== undefined) {
+                    const chatWindow = overlay._chatWindow;
+                    if (overlay._originalChatWindowPosition === '' || overlay._originalChatWindowPosition === 'static') {
+                        // Only restore if we actually changed it
+                        chatWindow.style.position = overlay._originalChatWindowPosition || '';
+                    }
+                }
+
+                // Restore chat scroll
+                if (overlay._messagesContainer) {
+                    overlay._messagesContainer.style.overflow = '';
+                }
+
+                // Remove overlay
+                if (overlay && overlay.parentNode) {
+                    overlay.remove();
+                }
+
+                console.log('Image fullscreen closed, widget state restored');
+            }, 300);
         }
 
         createSourcesDiv(sources) {
@@ -1298,7 +1896,12 @@
                                 fullUrl = `${baseUrl}${imgUrl}`;
                             }
 
-                            groupedHTML += `<img src="${fullUrl}" alt="Cottage ${cottageNum} image ${index + 1}" class="chatbot-cottage-image" loading="lazy" onerror="this.style.display='none';" />`;
+                            groupedHTML += `<div class="chatbot-image-wrapper">
+                                <div class="chatbot-image-loader">
+                                    <div class="chatbot-spinner"></div>
+                                </div>
+                                <img src="${fullUrl}" alt="Cottage ${cottageNum} image ${index + 1}" class="chatbot-cottage-image" loading="eager" onerror="this.style.display='none';" onload="this.parentElement.querySelector('.chatbot-image-loader').style.display='none';" />
+                            </div>`;
                         });
 
                         groupedHTML += '</div>'; // chatbot-image-gallery
@@ -1307,6 +1910,9 @@
                 });
 
                 messageDiv.insertAdjacentHTML('beforeend', groupedHTML);
+
+                // Add click handlers to images for fullscreen viewing
+                setTimeout(() => this.attachImageClickHandlers(messageDiv), 0);
                 return;
             }
 
@@ -1328,11 +1934,1228 @@
                     fullUrl = `${baseUrl}${imgUrl}`;
                 }
 
-                galleryHTML += `<img src="${fullUrl}" alt="Cottage image ${index + 1}" class="chatbot-cottage-image" loading="lazy" onerror="this.style.display='none';" />`;
+                galleryHTML += `<div class="chatbot-image-wrapper">
+                    <div class="chatbot-image-loader">
+                        <div class="chatbot-spinner"></div>
+                    </div>
+                    <img src="${fullUrl}" alt="Cottage image ${index + 1}" class="chatbot-cottage-image" loading="lazy" onerror="this.style.display='none';" onload="this.parentElement.querySelector('.chatbot-image-loader').style.display='none';" />
+                </div>`;
             });
             galleryHTML += '</div>';
 
             messageDiv.insertAdjacentHTML('beforeend', galleryHTML);
+
+            // Add click handlers to images for fullscreen viewing
+            setTimeout(() => this.attachImageClickHandlers(messageDiv), 0);
+        }
+
+        toggleVoiceRecording() {
+            if (this.isRecording) {
+                this.stopVoiceRecording();
+            } else {
+                this.startVoiceRecording();
+            }
+        }
+
+        updateVoiceButtonState() {
+            const voiceBtn = document.getElementById('chatbot-voice');
+            if (!voiceBtn) return;
+
+            const icon = voiceBtn.querySelector('.chatbot-voice-icon');
+            const waveform = voiceBtn.querySelector('.chatbot-voice-waveform');
+            const checkmark = voiceBtn.querySelector('.chatbot-voice-checkmark');
+
+            if (this.isRecording) {
+                // Recording state - show waveform, hide icon and checkmark
+                voiceBtn.classList.add('recording');
+                voiceBtn.classList.remove('processing');
+                if (icon) icon.style.display = 'none';
+                if (waveform) waveform.style.display = 'flex';
+                if (checkmark) checkmark.style.display = 'none';
+
+                // Animate waveform based on audio levels
+                this.animateWaveform();
+            } else if (this.isPlayingTTS) {
+                // During TTS - show waveform to indicate listening for interruptions
+                voiceBtn.classList.add('recording');
+                voiceBtn.classList.remove('processing');
+                if (icon) icon.style.display = 'none';
+                if (waveform) waveform.style.display = 'flex';
+                if (checkmark) checkmark.style.display = 'none';
+
+                // Animate waveform based on interruption monitoring audio levels
+                this.animateWaveform();
+            } else if (this.isProcessingAudio || this.isWaitingForResponse) {
+                // Processing state - show checkmark, hide icon and waveform
+                voiceBtn.classList.remove('recording');
+                voiceBtn.classList.add('processing');
+                if (icon) icon.style.display = 'none';
+                if (waveform) waveform.style.display = 'none';
+                if (checkmark) checkmark.style.display = 'block';
+                this.stopWaveformAnimation();
+            } else {
+                // Idle state - show icon, hide waveform and checkmark
+                voiceBtn.classList.remove('recording', 'processing');
+                if (icon) icon.style.display = 'block';
+                if (waveform) waveform.style.display = 'none';
+                if (checkmark) checkmark.style.display = 'none';
+                this.stopWaveformAnimation();
+            }
+        }
+
+        animateWaveform() {
+            if (!this.isRecording && !this.isPlayingTTS) {
+                this.stopWaveformAnimation();
+                return;
+            }
+
+            const voiceBtn = document.getElementById('chatbot-voice');
+            if (!voiceBtn) return;
+
+            const waveform = voiceBtn.querySelector('.chatbot-voice-waveform');
+            if (!waveform) return;
+
+            const bars = waveform.querySelectorAll('.wave-bar');
+            if (bars.length === 0) return;
+
+            // Get current audio level if analyser is available
+            let audioLevel = 0.5; // Default level
+            if (this.analyserNode) {
+                const bufferLength = this.analyserNode.frequencyBinCount;
+                const dataArray = new Uint8Array(bufferLength);
+                this.analyserNode.getByteFrequencyData(dataArray);
+
+                // Calculate average level
+                let sum = 0;
+                for (let i = 0; i < dataArray.length; i++) {
+                    sum += dataArray[i];
+                }
+                audioLevel = sum / (dataArray.length * 255); // Normalize to 0-1
+            }
+
+            // Animate each bar with slight delay for wave effect
+            bars.forEach((bar, index) => {
+                const delay = index * 0.1;
+                const baseHeight = 0.3 + (audioLevel * 0.7); // 30% to 100% height
+                const variation = 0.2 * Math.sin(Date.now() / 200 + delay);
+                const height = Math.max(0.2, Math.min(1.0, baseHeight + variation));
+
+                bar.style.height = `${height * 100}%`;
+                bar.style.transition = 'height 0.1s ease-out';
+            });
+
+            // Continue animation
+            if (this.isRecording || this.isPlayingTTS) {
+                this.waveformAnimationId = requestAnimationFrame(() => this.animateWaveform());
+            }
+        }
+
+        stopWaveformAnimation() {
+            if (this.waveformAnimationId) {
+                cancelAnimationFrame(this.waveformAnimationId);
+                this.waveformAnimationId = null;
+            }
+
+            // Reset waveform bars to default
+            const voiceBtn = document.getElementById('chatbot-voice');
+            if (voiceBtn) {
+                const waveform = voiceBtn.querySelector('.chatbot-voice-waveform');
+                if (waveform) {
+                    const bars = waveform.querySelectorAll('.wave-bar');
+                    bars.forEach(bar => {
+                        bar.style.height = '30%';
+                    });
+                }
+            }
+        }
+
+        async connectVoiceWebSocket() {
+            if (this.voiceWebSocket && this.voiceWebSocket.readyState === WebSocket.OPEN) {
+                return;
+            }
+
+            return new Promise((resolve, reject) => {
+                const wsUrl = this.voiceAgentUrl.replace('http://', 'ws://').replace('https://', 'wss://') + '/ws/voice';
+                this.voiceWebSocket = new WebSocket(wsUrl);
+
+                this.voiceWebSocket.onopen = () => {
+                    console.log('✅ Voice agent WebSocket connected');
+                    resolve();
+                };
+
+                this.voiceWebSocket.onmessage = async (event) => {
+                    if (event.data instanceof Blob) {
+                        const audioUrl = URL.createObjectURL(event.data);
+                        await this.playVoiceAudio(audioUrl);
+                    } else {
+                        try {
+                            const data = JSON.parse(event.data);
+                            await this.handleVoiceWebSocketMessage(data);
+                        } catch (e) {
+                            console.error('Error parsing WebSocket message:', e);
+                        }
+                    }
+                };
+
+                this.voiceWebSocket.onerror = (error) => {
+                    console.error('WebSocket error:', error);
+                    reject(error);
+                };
+
+                this.voiceWebSocket.onclose = (event) => {
+                    console.log('WebSocket closed', event.code, event.reason);
+                    this.voiceWebSocket = null;
+                };
+            });
+        }
+
+        async handleVoiceWebSocketMessage(data) {
+            if (data.type === 'connected') {
+                console.log('Connected to voice agent');
+            } else if (data.type === 'status') {
+                console.log('Voice agent status:', data.message);
+                // Show status message in UI (only if it's a meaningful status)
+                if (data.message && !data.message.toLowerCase().includes('ready')) {
+                    this.showVoiceStatus(data.message, 'info');
+                }
+            } else if (data.type === 'ready') {
+                this.voiceWebSocket.send(JSON.stringify({
+                    type: 'init',
+                    session_id: this.sessionId
+                }));
+            } else if (data.type === 'answer') {
+                console.log('✅ Received answer from voice agent');
+
+                // Stop interruption monitoring (no longer waiting)
+                if (this.interruptionMonitorId) {
+                    cancelAnimationFrame(this.interruptionMonitorId);
+                    this.interruptionMonitorId = null;
+                }
+
+                this.isWaitingForResponse = false;
+                this.isProcessingAudio = false;
+                // Hide checkmark, return to idle
+                this.updateVoiceButtonState();
+
+                // Show "Received answer" status
+                this.showVoiceStatus('Received answer from voice agent', 'received');
+
+                // Hide status after a short delay (before showing the actual answer)
+                setTimeout(() => {
+                    this.hideVoiceStatus();
+                }, 1500);
+
+                if (data.question) {
+                    this.addMessage('user', data.question);
+                }
+                if (data.text) {
+                    this.addMessage('assistant', data.text, data.sources || [], data.cottage_images || {}, data.follow_up_actions);
+                }
+
+                if (data.audio) {
+                    const audioBytes = Uint8Array.from(atob(data.audio), c => c.charCodeAt(0));
+                    const audioBlob = new Blob([audioBytes], { type: 'audio/wav' });
+                    const audioUrl = URL.createObjectURL(audioBlob);
+                    // Play TTS audio - after it ends, it will automatically start listening again
+                    await this.playVoiceAudio(audioUrl);
+                } else {
+                    // No audio, but still start listening for next input (conversational agent)
+                    setTimeout(() => {
+                        if (this.voiceWebSocket && this.voiceWebSocket.readyState === WebSocket.OPEN && !this.isRecording && !this.isPlayingTTS) {
+                            console.log('🎤 No TTS audio, automatically starting to listen for user input...');
+                            this.voiceDetected = false;
+                            this.audioBuffer = [];
+                            this.speechHistory = [];
+                            this.startVoiceRecording();
+                        }
+                    }, 500);
+                }
+            } else if (data.type === 'error') {
+                // Stop interruption monitoring on error
+                if (this.interruptionMonitorId) {
+                    cancelAnimationFrame(this.interruptionMonitorId);
+                    this.interruptionMonitorId = null;
+                }
+
+                // Hide checkmark on error
+                this.isWaitingForResponse = false;
+                this.isProcessingAudio = false;
+                this.updateVoiceButtonState();
+                console.error('Voice agent error:', data.message);
+                this.showVoiceStatus(`Error: ${data.message}`, 'error');
+                setTimeout(() => {
+                    this.hideVoiceStatus();
+                }, 3000);
+
+                // After error, still start listening again (conversational agent)
+                setTimeout(() => {
+                    if (this.voiceWebSocket && this.voiceWebSocket.readyState === WebSocket.OPEN && !this.isRecording && !this.isPlayingTTS) {
+                        console.log('🎤 Error occurred, automatically restarting to listen for user input...');
+                        this.voiceDetected = false;
+                        this.audioBuffer = [];
+                        this.speechHistory = [];
+                        this.startVoiceRecording();
+                    }
+                }, 2000);
+            }
+        }
+
+        async startVoiceRecording() {
+            if (this.isRecording) {
+                return;
+            }
+
+            console.log('🎤 Starting voice recording...');
+            try {
+                await this.connectVoiceWebSocket();
+
+                if (!this.audioStream) {
+                    this.audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                }
+
+                this.isRecording = true;
+                this.voiceDetected = false;
+                this.audioBuffer = [];
+                this.speechHistory = [];
+                this.updateVoiceButtonState();
+
+                if (!this.audioContext) {
+                    this.audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                }
+
+                if (this.audioContext.state === 'suspended') {
+                    await this.audioContext.resume();
+                }
+
+                this.audioSource = this.audioContext.createMediaStreamSource(this.audioStream);
+                this.analyserNode = this.audioContext.createAnalyser();
+                this.analyserNode.fftSize = 4096;
+                this.analyserNode.smoothingTimeConstant = 0.8;
+
+                this.audioSource.connect(this.analyserNode);
+
+                const bufferLength = this.analyserNode.fftSize;
+                const dataArray = new Float32Array(bufferLength);
+                let lastCollectionTime = 0;
+                const COLLECTION_INTERVAL = 100;
+
+                const processAudio = () => {
+                    if (!this.isRecording) {
+                        this.animationFrameId = null;
+                        return;
+                    }
+
+                    const now = Date.now();
+                    const timeSinceLastCollection = now - lastCollectionTime;
+
+                    let inputData;
+                    if (typeof this.analyserNode.getFloatTimeDomainData === 'function') {
+                        this.analyserNode.getFloatTimeDomainData(dataArray);
+                        inputData = new Float32Array(dataArray);
+                    } else {
+                        const byteArray = new Uint8Array(this.analyserNode.fftSize);
+                        this.analyserNode.getByteTimeDomainData(byteArray);
+                        inputData = new Float32Array(this.analyserNode.fftSize);
+                        for (let i = 0; i < this.analyserNode.fftSize; i++) {
+                            inputData[i] = (byteArray[i] - 128) / 128.0;
+                        }
+                    }
+
+                    const rms = this.calculateRMS(inputData);
+
+                    if (timeSinceLastCollection >= COLLECTION_INTERVAL && rms >= this.minRMSForRecording && rms > 0.02) {
+                        const buffer = new Float32Array(inputData.length);
+                        buffer.set(inputData);
+                        this.audioBuffer.push(buffer);
+                        lastCollectionTime = now;
+
+                        this.speechHistory.push(true);
+                        if (this.speechHistory.length > this.speechHistorySize) {
+                            this.speechHistory.shift();
+                        }
+                    }
+
+                    if (rms >= this.minRMSForRecording) {
+                        if (!this.voiceDetected) {
+                            console.log('✅ Voice detected, RMS:', rms.toFixed(4));
+                            // Show waiting for response status when voice is detected
+                            this.showVoiceStatus('Waiting for response...', 'processing');
+                        }
+                        this.voiceDetected = true;
+
+                        if (this.silenceTimer) {
+                            clearTimeout(this.silenceTimer);
+                            this.silenceTimer = null;
+                        }
+                    } else if (this.voiceDetected && rms < 0.02) {
+                        // Only start silence timer if we have enough audio collected
+                        // Require at least 1 second of audio (10 buffers at 100ms each)
+                        if (!this.silenceTimer && !this.isProcessingAudio && !this.isPlayingTTS && this.audioBuffer.length >= 10) {
+                            this.startSilenceTimer();
+                        }
+                    }
+
+                    this.animationFrameId = requestAnimationFrame(processAudio);
+                };
+
+                this.animationFrameId = requestAnimationFrame(processAudio);
+
+                // Don't start silence timer immediately - wait for voice to be detected first
+                // The silence timer will start automatically when voice is detected and then stops
+
+            } catch (error) {
+                console.error('Error starting voice recording:', error);
+                this.isRecording = false;
+                this.updateVoiceButtonState();
+                // Show error in UI
+                this.showVoiceStatus(`Error: ${error.message}`, 'error');
+                setTimeout(() => {
+                    this.hideVoiceStatus();
+                }, 3000);
+            }
+        }
+
+        stopVoiceRecording(skipButtonUpdate = false, keepStreamActive = false) {
+            console.log('🛑 Stopping voice recording...');
+
+            if (this.silenceTimer) {
+                clearTimeout(this.silenceTimer);
+                this.silenceTimer = null;
+            }
+
+            if (this.animationFrameId !== null) {
+                cancelAnimationFrame(this.animationFrameId);
+                this.animationFrameId = null;
+            }
+
+            // Stop waveform animation
+            this.stopWaveformAnimation();
+
+            // Don't disconnect audio stream/analyser if we need to keep it active
+            // (for interruption monitoring or if explicitly requested)
+            const shouldKeepStream = keepStreamActive || this.isPlayingTTS || this.isWaitingForResponse;
+
+            if (!shouldKeepStream) {
+                if (this.analyserNode) {
+                    this.analyserNode.disconnect();
+                    this.analyserNode = null;
+                }
+
+                if (this.audioSource) {
+                    this.audioSource.disconnect();
+                    this.audioSource = null;
+                }
+
+                if (this.audioStream) {
+                    this.audioStream.getTracks().forEach(track => track.stop());
+                    this.audioStream = null;
+                }
+            } else {
+                // Keep audio stream active for interruption monitoring
+                console.log('Keeping audio stream active for interruption monitoring');
+            }
+
+            this.isRecording = false;
+            // Don't clear audioBuffer if we're about to process it or keep listening
+            if (!this.isProcessingAudio && !this.isWaitingForResponse && !keepStreamActive) {
+                this.audioBuffer = [];
+            }
+            this.voiceDetected = false;
+
+            // Only update button if not skipping (when processing, we'll update it after)
+            if (!skipButtonUpdate) {
+                this.updateVoiceButtonState();
+            }
+        }
+
+        startSilenceTimer() {
+            if (this.silenceTimer || this.isProcessingAudio || this.isPlayingTTS) {
+                return;
+            }
+
+            this.silenceTimer = setTimeout(() => {
+                if (this.audioBuffer.length > 0 && !this.isProcessingAudio && !this.isPlayingTTS) {
+                    const totalSamples = this.audioBuffer.reduce((sum, buf) => sum + buf.length, 0);
+                    const minSamples = this.audioContext ? (this.audioContext.sampleRate * 0.3) : 9600;
+
+                    if (totalSamples >= minSamples && this.voiceDetected) {
+                        this.processAudioChunks();
+                    } else {
+                        this.audioBuffer = [];
+                        this.voiceDetected = false;
+                    }
+                }
+            }, 800);
+        }
+
+        calculateRMS(buffer) {
+            let sum = 0;
+            for (let i = 0; i < buffer.length; i++) {
+                sum += buffer[i] * buffer[i];
+            }
+            return Math.sqrt(sum / buffer.length);
+        }
+
+        async processAudioChunks() {
+            if (this.isProcessingAudio || this.audioBuffer.length === 0) {
+                return;
+            }
+
+            console.log('🎤 Processing audio chunks...', this.audioBuffer.length, 'buffers');
+
+            // Stop recording first (hide waveform)
+            this.isRecording = false;
+            this.stopWaveformAnimation();
+
+            // Set processing state
+            this.isProcessingAudio = true;
+            this.isWaitingForResponse = true;
+
+            // Update button to show checkmark immediately (processing state)
+            this.updateVoiceButtonState();
+
+            try {
+                const totalLength = this.audioBuffer.reduce((sum, buf) => sum + buf.length, 0);
+                if (totalLength === 0) {
+                    this.isProcessingAudio = false;
+                    this.isWaitingForResponse = false;
+                    return;
+                }
+
+                const combinedBuffer = new Float32Array(totalLength);
+                let offset = 0;
+                for (const buffer of this.audioBuffer) {
+                    combinedBuffer.set(buffer, offset);
+                    offset += buffer.length;
+                }
+
+                const sampleRate = this.audioContext.sampleRate;
+                const duration = totalLength / sampleRate;
+
+                // Require minimum 0.8 seconds of audio for reliable VAD detection
+                // Also require that voice was actually detected
+                if (duration < 0.8) {
+                    console.log(`⚠️ Audio too short (${duration.toFixed(2)}s), need at least 0.8s. Resuming recording...`);
+                    this.isProcessingAudio = false;
+                    this.isWaitingForResponse = false;
+                    // Resume recording
+                    this.isRecording = true;
+                    this.updateVoiceButtonState();
+                    return;
+                }
+
+                // Require that voice was actually detected before processing
+                if (!this.voiceDetected) {
+                    console.log('⚠️ No voice detected in audio, resuming recording...');
+                    this.isProcessingAudio = false;
+                    this.isWaitingForResponse = false;
+                    this.isRecording = true;
+                    this.updateVoiceButtonState();
+                    return;
+                }
+
+                const wavBuffer = this.float32ArrayToWav(combinedBuffer, sampleRate);
+                const audioBlob = new Blob([wavBuffer], { type: 'audio/wav' });
+
+                if (this.voiceWebSocket && this.voiceWebSocket.readyState === WebSocket.OPEN) {
+                    // Stop recording (hide waveform, but keep audio stream active for interruption monitoring)
+                    this.isRecording = false;
+                    this.stopVoiceRecording(true, true); // Skip button update, keep stream active
+
+                    // Send audio to backend
+                    this.voiceWebSocket.send(audioBlob);
+                    console.log('✅ Audio sent to backend, showing checkmark and resuming listening');
+
+                    // Update status to show we're waiting for response
+                    this.showVoiceStatus('Waiting for response...', 'processing');
+
+                    // Set processing state (checkmark will show)
+                    this.isProcessingAudio = false; // Audio processing done, now waiting
+                    this.isWaitingForResponse = true; // Keep this true to show checkmark
+                    this.audioBuffer = [];
+                    this.voiceDetected = false;
+
+                    // Update button to show checkmark (processing/waiting state)
+                    this.updateVoiceButtonState();
+
+                    // Start listening again for interruptions (keep audio stream active)
+                    this.startListeningForInterruption();
+                } else {
+                    this.hideVoiceStatus();
+                    this.isProcessingAudio = false;
+                    this.isWaitingForResponse = false;
+                    this.audioBuffer = [];
+                    this.updateVoiceButtonState();
+                }
+            } catch (error) {
+                console.error('Error processing audio:', error);
+                this.isProcessingAudio = false;
+                this.isWaitingForResponse = false;
+            }
+        }
+
+        float32ArrayToWav(buffer, sampleRate) {
+            const length = buffer.length;
+            const arrayBuffer = new ArrayBuffer(44 + length * 2);
+            const view = new DataView(arrayBuffer);
+
+            const writeString = (offset, string) => {
+                for (let i = 0; i < string.length; i++) {
+                    view.setUint8(offset + i, string.charCodeAt(i));
+                }
+            };
+
+            writeString(0, 'RIFF');
+            view.setUint32(4, 36 + length * 2, true);
+            writeString(8, 'WAVE');
+            writeString(12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, 1, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * 2, true);
+            view.setUint16(32, 2, true);
+            view.setUint16(34, 16, true);
+            writeString(36, 'data');
+            view.setUint32(40, length * 2, true);
+
+            let offset = 44;
+            for (let i = 0; i < length; i++) {
+                const s = Math.max(-1, Math.min(1, buffer[i]));
+                view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+                offset += 2;
+            }
+
+            return arrayBuffer;
+        }
+
+        async playVoiceAudio(audioUrl) {
+            return new Promise((resolve, reject) => {
+                // Stop any currently playing TTS audio before starting new one
+                if (this.currentAudio && !this.currentAudio.paused) {
+                    console.log('🛑 Stopping previous TTS audio before playing new one');
+                    this.currentAudio.pause();
+                    this.currentAudio.currentTime = 0;
+                    if (this.currentAudio.src && this.currentAudio.src.startsWith('blob:')) {
+                        URL.revokeObjectURL(this.currentAudio.src);
+                    }
+                    this.currentAudio = null;
+                }
+
+                this.isPlayingTTS = true;
+                this.ttsStartTime = Date.now();
+                const audio = new Audio(audioUrl);
+                this.currentAudio = audio;
+
+                // Ensure audio stream is active for interruption monitoring
+                if (!this.audioStream || !this.analyserNode) {
+                    this.initializeAudioForInterruption();
+                }
+
+                // Update UI to show waveform during TTS (listening for interruptions)
+                this.updateVoiceButtonState();
+
+                // Start monitoring for interruptions
+                this.startInterruptionMonitoring();
+
+                audio.onended = () => {
+                    this.stopInterruptionMonitoring();
+                    URL.revokeObjectURL(audioUrl);
+                    this.currentAudio = null;
+                    this.isPlayingTTS = false;
+                    this.isWaitingForResponse = false;
+                    this.ttsStartTime = null;
+
+                    // After TTS ends, automatically start listening for next user input
+                    // This is a conversational agent - it should continuously listen
+                    setTimeout(() => {
+                        // Always start recording after TTS ends if WebSocket is open
+                        if (this.voiceWebSocket && this.voiceWebSocket.readyState === WebSocket.OPEN) {
+                            console.log('🎤 TTS ended, automatically starting to listen for user input...');
+                            // Reset voice detection state
+                            this.voiceDetected = false;
+                            this.audioBuffer = [];
+                            this.speechHistory = [];
+                            // Start recording - it will wait for actual voice before processing
+                            this.startVoiceRecording();
+                        } else {
+                            console.log('⚠️ WebSocket not ready, cannot start listening');
+                        }
+                    }, 200); // Small delay to avoid processing TTS echo
+
+                    resolve();
+                };
+
+                audio.onerror = (error) => {
+                    this.stopInterruptionMonitoring();
+                    console.error('Error playing audio:', error);
+                    URL.revokeObjectURL(audioUrl);
+                    this.currentAudio = null;
+                    this.isPlayingTTS = false;
+                    this.ttsStartTime = null;
+
+                    // After error, still start listening again (conversational agent)
+                    setTimeout(() => {
+                        if (this.voiceWebSocket && this.voiceWebSocket.readyState === WebSocket.OPEN && !this.isRecording) {
+                            console.log('🎤 TTS error, automatically starting to listen for user input...');
+                            this.voiceDetected = false;
+                            this.audioBuffer = [];
+                            this.speechHistory = [];
+                            this.startVoiceRecording();
+                        } else if (!this.isRecording) {
+                            this.cleanupAudioStream();
+                        }
+                    }, 200);
+
+                    reject(error);
+                };
+
+                audio.play().catch(error => {
+                    this.stopInterruptionMonitoring();
+                    console.error('Error starting audio playback:', error);
+                    this.isPlayingTTS = false;
+                    this.ttsStartTime = null;
+
+                    // After error, still start listening again (conversational agent)
+                    setTimeout(() => {
+                        if (this.voiceWebSocket && this.voiceWebSocket.readyState === WebSocket.OPEN && !this.isRecording) {
+                            console.log('🎤 TTS play error, automatically starting to listen for user input...');
+                            this.voiceDetected = false;
+                            this.audioBuffer = [];
+                            this.speechHistory = [];
+                            this.startVoiceRecording();
+                        } else if (!this.isRecording) {
+                            this.cleanupAudioStream();
+                        }
+                    }, 200);
+
+                    reject(error);
+                });
+            });
+        }
+
+        cleanupAudioStream() {
+            // Only cleanup if we're not recording and not playing TTS
+            if (this.isRecording || this.isPlayingTTS || this.isWaitingForResponse) {
+                return;
+            }
+
+            console.log('Cleaning up audio stream');
+
+            if (this.analyserNode) {
+                this.analyserNode.disconnect();
+                this.analyserNode = null;
+            }
+
+            if (this.audioSource) {
+                this.audioSource.disconnect();
+                this.audioSource = null;
+            }
+
+            if (this.audioStream) {
+                this.audioStream.getTracks().forEach(track => track.stop());
+                this.audioStream = null;
+            }
+        }
+
+        stopTTSPlayback() {
+            if (this.currentAudio) {
+                console.log('🛑 Stopping TTS playback due to interruption');
+                this.currentAudio.pause();
+                this.currentAudio.currentTime = 0;
+                if (this.currentAudio.src && this.currentAudio.src.startsWith('blob:')) {
+                    URL.revokeObjectURL(this.currentAudio.src);
+                }
+                this.currentAudio = null;
+            }
+            this.stopInterruptionMonitoring();
+            this.isPlayingTTS = false;
+            this.ttsStartTime = null;
+            // Update UI - stop waveform animation
+            this.updateVoiceButtonState();
+        }
+
+        startInterruptionMonitoring() {
+            // Only monitor if we have an audio stream and analyser
+            if (!this.audioStream || !this.analyserNode) {
+                console.log('⚠️ Audio stream not available for interruption monitoring, initializing...');
+                // Try to get audio stream if not already available
+                this.initializeAudioForInterruption().then(() => {
+                    // Restart monitoring after initialization
+                    if (this.isPlayingTTS) {
+                        this.startInterruptionMonitoring();
+                    }
+                });
+                return;
+            }
+
+            // Verify audio stream is still active
+            if (this.audioStream) {
+                const tracks = this.audioStream.getAudioTracks();
+                const activeTracks = tracks.filter(track => track.readyState === 'live');
+                if (activeTracks.length === 0) {
+                    console.log('⚠️ Audio stream tracks are not live, reinitializing...');
+                    this.initializeAudioForInterruption().then(() => {
+                        if (this.isPlayingTTS) {
+                            this.startInterruptionMonitoring();
+                        }
+                    });
+                    return;
+                }
+            }
+
+            // Clear any existing monitoring
+            this.stopInterruptionMonitoring();
+
+            console.log('🎤 Starting interruption monitoring during TTS playback');
+
+            // Use FFT for frequency analysis
+            const fftSize = 2048;
+            this.analyserNode.fftSize = fftSize;
+            const bufferLength = this.analyserNode.frequencyBinCount;
+            const dataArray = new Float32Array(bufferLength);
+            const timeDataArray = new Float32Array(fftSize);
+
+            // Initialize audio buffer for capturing interruption audio
+            if (!this.audioBuffer) {
+                this.audioBuffer = [];
+            }
+            const interruptionAudioBuffer = [];
+            let lastCollectionTime = Date.now();
+            const COLLECTION_INTERVAL = 100; // Collect audio every 100ms
+
+            let interruptionStartTime = null;
+            let lastSpeechFrameTime = null;
+
+            const monitorInterruption = () => {
+                if (!this.isPlayingTTS) {
+                    console.log('🛑 Stopping interruption monitoring (TTS ended)');
+                    this.interruptionMonitorId = null;
+                    interruptionStartTime = null;
+                    return;
+                }
+
+                // Verify analyser is still connected
+                if (!this.analyserNode || !this.audioStream) {
+                    console.log('⚠️ Analyser or audio stream lost during monitoring, reinitializing...');
+                    this.initializeAudioForInterruption().then(() => {
+                        if (this.isPlayingTTS) {
+                            this.startInterruptionMonitoring();
+                        }
+                    });
+                    return;
+                }
+
+                // Check if we're still in cooldown period
+                const timeSinceTTSStart = Date.now() - this.ttsStartTime;
+                if (timeSinceTTSStart < this.interruptionCooldown) {
+                    this.interruptionMonitorId = requestAnimationFrame(monitorInterruption);
+                    return;
+                }
+
+                // Get frequency data for speech detection
+                this.analyserNode.getFloatFrequencyData(dataArray);
+
+                // Get time domain data for RMS
+                this.analyserNode.getFloatTimeDomainData(timeDataArray);
+                const rms = this.calculateRMS(timeDataArray);
+
+                // Collect audio data during monitoring to capture interruption speech
+                const currentTime = Date.now();
+                if (currentTime - lastCollectionTime >= COLLECTION_INTERVAL) {
+                    const buffer = new Float32Array(timeDataArray.length);
+                    buffer.set(timeDataArray);
+                    interruptionAudioBuffer.push(buffer);
+                    // Keep only last 3 seconds of audio (30 buffers at 100ms each)
+                    if (interruptionAudioBuffer.length > 30) {
+                        interruptionAudioBuffer.shift();
+                    }
+                    lastCollectionTime = currentTime;
+                }
+
+                // Calculate sample rate (usually 44100 or 48000)
+                const sampleRate = this.audioContext.sampleRate;
+
+                // Analyze frequency content for human speech (300-3400 Hz)
+                const speechEnergy = this.calculateSpeechFrequencyEnergy(dataArray, sampleRate);
+                const totalEnergy = this.calculateTotalEnergy(dataArray);
+                const speechRatio = totalEnergy > 0 ? speechEnergy / totalEnergy : 0;
+
+                // During TTS, use higher RMS threshold to filter out TTS echo
+                // But be more lenient with speech characteristics to catch real user speech
+                const ttsRMSThreshold = this.interruptionRMSThreshold; // Already set higher for TTS
+
+                // Check if this looks like human speech
+                // During TTS, we need to distinguish user speech from TTS echo
+                const isSpeechLike = (
+                    rms >= ttsRMSThreshold && // High RMS (filters TTS echo)
+                    speechRatio >= this.speechFreqThreshold &&
+                    this.hasSpeechCharacteristics(dataArray, sampleRate, rms, true) // Pass TTS context
+                );
+
+                // Track interruption history with speech detection
+                this.interruptionHistory.push({
+                    isSpeech: isSpeechLike,
+                    rms: rms,
+                    speechRatio: speechRatio,
+                    timestamp: Date.now()
+                });
+
+                if (this.interruptionHistory.length > this.interruptionHistorySize) {
+                    this.interruptionHistory.shift();
+                }
+
+                // Check for sustained speech pattern
+                const now = Date.now();
+                if (isSpeechLike) {
+                    if (interruptionStartTime === null) {
+                        interruptionStartTime = now;
+                    }
+                    lastSpeechFrameTime = now;
+                } else {
+                    // Reset if speech stops for too long
+                    if (lastSpeechFrameTime && (now - lastSpeechFrameTime) > 200) {
+                        interruptionStartTime = null;
+                    }
+                }
+
+                // Require sustained speech for minimum duration
+                const speechDuration = interruptionStartTime ? (now - interruptionStartTime) : 0;
+
+                // Count speech frames in recent history
+                const recentHistory = this.interruptionHistory.slice(-this.interruptionHistorySize);
+                const speechFrames = recentHistory.filter(h => h.isSpeech).length;
+                const speechRatioInHistory = speechFrames / recentHistory.length;
+
+                // Trigger interruption only if:
+                // 1. Current frame has speech-like characteristics
+                // 2. Speech has been sustained for minimum duration
+                // 3. High percentage of recent frames show speech
+                // During TTS, be slightly more aggressive with detection
+                const minDuration = this.isPlayingTTS ? Math.max(150, this.interruptionMinDuration * 0.7) : this.interruptionMinDuration;
+                const minConfidence = this.isPlayingTTS ? Math.max(0.5, this.interruptionConfidenceThreshold * 0.85) : this.interruptionConfidenceThreshold;
+
+                if (
+                    isSpeechLike &&
+                    speechDuration >= minDuration &&
+                    speechRatioInHistory >= minConfidence &&
+                    rms >= this.interruptionRMSThreshold
+                ) {
+                    console.log('🛑 User interruption detected during TTS!', {
+                        rms: rms.toFixed(4),
+                        speechRatio: speechRatio.toFixed(2),
+                        speechRatioInHistory: speechRatioInHistory.toFixed(2),
+                        duration: speechDuration + 'ms',
+                        isPlayingTTS: this.isPlayingTTS,
+                        bufferSize: interruptionAudioBuffer.length
+                    });
+
+                    // Transfer collected audio buffer to main audio buffer
+                    this.audioBuffer = [...interruptionAudioBuffer];
+                    console.log(`✅ Transferred ${this.audioBuffer.length} audio chunks from interruption monitoring`);
+
+                    this.handleInterruption();
+                    return;
+                }
+
+                this.interruptionMonitorId = requestAnimationFrame(monitorInterruption);
+            };
+
+            this.interruptionMonitorId = requestAnimationFrame(monitorInterruption);
+        }
+
+        calculateSpeechFrequencyEnergy(frequencyData, sampleRate) {
+            // Calculate energy in human speech frequency range (300-3400 Hz)
+            const nyquist = sampleRate / 2;
+            const fftSize = frequencyData.length * 2;
+            const freqResolution = nyquist / frequencyData.length;
+
+            let speechEnergy = 0;
+            const lowBin = Math.floor(this.speechFreqLow / freqResolution);
+            const highBin = Math.floor(this.speechFreqHigh / freqResolution);
+
+            for (let i = lowBin; i <= highBin && i < frequencyData.length; i++) {
+                // Convert dB to linear scale for energy calculation
+                const magnitude = Math.pow(10, frequencyData[i] / 20);
+                speechEnergy += magnitude * magnitude;
+            }
+
+            return speechEnergy;
+        }
+
+        calculateTotalEnergy(frequencyData) {
+            // Calculate total energy across all frequencies
+            let totalEnergy = 0;
+            for (let i = 0; i < frequencyData.length; i++) {
+                const magnitude = Math.pow(10, frequencyData[i] / 20);
+                totalEnergy += magnitude * magnitude;
+            }
+            return totalEnergy;
+        }
+
+        hasSpeechCharacteristics(frequencyData, sampleRate, rms, duringTTS = false) {
+            // Additional checks to distinguish speech from noise
+            const nyquist = sampleRate / 2;
+            const freqResolution = nyquist / frequencyData.length;
+
+            // Check for formant-like peaks (characteristic of speech)
+            const speechBins = [];
+            const lowBin = Math.floor(this.speechFreqLow / freqResolution);
+            const highBin = Math.floor(this.speechFreqHigh / freqResolution);
+
+            for (let i = lowBin; i <= highBin && i < frequencyData.length; i++) {
+                speechBins.push(frequencyData[i]);
+            }
+
+            if (speechBins.length === 0) return false;
+
+            // Check for variation in speech frequencies (speech has more variation than steady noise)
+            const mean = speechBins.reduce((a, b) => a + b, 0) / speechBins.length;
+            const variance = speechBins.reduce((sum, val) => sum + Math.pow(val - mean, 2), 0) / speechBins.length;
+
+            // During TTS, be more lenient with variance (user speech might be mixed with TTS)
+            // Speech typically has more variance than steady noise (AC, traffic)
+            // But less variance than clicks or sudden spikes
+            const minVariance = duringTTS ? 30 : 50;
+            const maxVariance = duringTTS ? 600 : 500;
+            const hasGoodVariance = variance > minVariance && variance < maxVariance;
+
+            // Check for peak concentration in speech range (speech has concentrated energy)
+            const maxInSpeech = Math.max(...speechBins);
+            const maxOverall = Math.max(...frequencyData);
+            const peakConcentration = maxInSpeech / maxOverall;
+
+            // During TTS, be slightly more lenient with concentration
+            const minConcentration = duringTTS ? 0.4 : 0.5;
+            const hasGoodConcentration = peakConcentration > minConcentration;
+
+            // During TTS, allow higher RMS (user might be speaking loudly to interrupt)
+            // But still reject extremely loud sounds (clicks, bangs)
+            const maxRMS = duringTTS ? 0.7 : 0.5;
+            const notTooLoud = rms < maxRMS;
+
+            // During TTS, we already have a higher RMS threshold (0.12) which filters TTS echo
+            // So we don't need an additional multiplier - just use the threshold directly
+            // The higher threshold combined with speech characteristics should be enough
+
+            return hasGoodVariance && hasGoodConcentration && notTooLoud;
+        }
+
+        stopInterruptionMonitoring() {
+            if (this.interruptionMonitorId !== null) {
+                cancelAnimationFrame(this.interruptionMonitorId);
+                this.interruptionMonitorId = null;
+            }
+            this.interruptionHistory = [];
+        }
+
+        async initializeAudioForInterruption() {
+            try {
+                if (!this.audioStream) {
+                    this.audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                }
+
+                if (!this.audioContext) {
+                    this.audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                }
+
+                if (this.audioContext.state === 'suspended') {
+                    await this.audioContext.resume();
+                }
+
+                if (!this.audioSource) {
+                    this.audioSource = this.audioContext.createMediaStreamSource(this.audioStream);
+                }
+
+                if (!this.analyserNode) {
+                    this.analyserNode = this.audioContext.createAnalyser();
+                    this.analyserNode.fftSize = 4096;
+                    this.analyserNode.smoothingTimeConstant = 0.8;
+                    this.audioSource.connect(this.analyserNode);
+                }
+
+                // Now start monitoring
+                this.startInterruptionMonitoring();
+            } catch (error) {
+                console.error('Error initializing audio for interruption monitoring:', error);
+            }
+        }
+
+        handleInterruption() {
+            console.log('🛑 Handling user interruption - stopping TTS and starting recording');
+
+            // Stop TTS playback immediately
+            this.stopTTSPlayback();
+
+            // Stop interruption monitoring (we're now recording)
+            this.stopInterruptionMonitoring();
+
+            // Clear interruption history
+            this.interruptionHistory = [];
+
+            // Audio buffer should already contain interruption audio from monitoring
+            // Just mark that we've detected voice
+            this.voiceDetected = true;
+
+            // If audio buffer is empty, initialize it (shouldn't happen, but safety check)
+            if (!this.audioBuffer || this.audioBuffer.length === 0) {
+                this.audioBuffer = [];
+                console.log('⚠️ Audio buffer was empty, starting fresh');
+            } else {
+                console.log(`✅ Using existing audio buffer with ${this.audioBuffer.length} chunks`);
+            }
+
+            // Start recording immediately to capture the user's speech
+            if (!this.isRecording) {
+                // Ensure we have audio stream (should already be active from monitoring)
+                if (!this.audioStream || !this.analyserNode) {
+                    console.log('⚠️ Audio stream not ready, initializing...');
+                    this.initializeAudioForInterruption().then(() => {
+                        // Reconfigure analyser for recording (not just monitoring)
+                        if (this.analyserNode) {
+                            this.analyserNode.fftSize = 4096;
+                            this.analyserNode.smoothingTimeConstant = 0.8;
+                        }
+                        this.startVoiceRecording();
+                    }).catch(error => {
+                        console.error('Error initializing audio for interruption recording:', error);
+                    });
+                } else {
+                    // Audio stream is ready, just reconfigure analyser for recording
+                    if (!this.audioSource) {
+                        this.audioSource = this.audioContext.createMediaStreamSource(this.audioStream);
+                    }
+
+                    // Reconfigure analyser for recording (don't disconnect, just update settings)
+                    if (this.analyserNode) {
+                        this.analyserNode.fftSize = 4096;
+                        this.analyserNode.smoothingTimeConstant = 0.8;
+                    }
+
+                    // Start recording immediately
+                    console.log('✅ Starting voice recording after interruption');
+                    this.startVoiceRecording();
+                }
+            } else {
+                // Already recording, just ensure we're capturing
+                console.log('Already recording, continuing to capture interruption');
+            }
+
+            // Show status
+            this.showVoiceStatus('Listening...', 'processing');
+        }
+
+        startListeningForInterruption() {
+            // Start monitoring for user interruption while waiting for response
+            if (!this.audioStream || !this.analyserNode) {
+                console.log('Audio stream not available for interruption monitoring');
+                return;
+            }
+
+            // Ensure analyser is connected
+            if (!this.audioSource) {
+                this.audioSource = this.audioContext.createMediaStreamSource(this.audioStream);
+            }
+
+            if (!this.analyserNode) {
+                this.analyserNode = this.audioContext.createAnalyser();
+                this.analyserNode.fftSize = 4096;
+                this.analyserNode.smoothingTimeConstant = 0.8;
+                this.audioSource.connect(this.analyserNode);
+            }
+
+            // Start monitoring for interruptions
+            this.monitorForInterruptionWhileWaiting();
+        }
+
+        monitorForInterruptionWhileWaiting() {
+            if (!this.isWaitingForResponse || this.isRecording) {
+                return; // Stop monitoring if not waiting or already recording
+            }
+
+            const bufferLength = this.analyserNode.fftSize;
+            const dataArray = new Float32Array(bufferLength);
+
+            const checkInterruption = () => {
+                if (!this.isWaitingForResponse || this.isRecording) {
+                    if (this.interruptionMonitorId) {
+                        cancelAnimationFrame(this.interruptionMonitorId);
+                        this.interruptionMonitorId = null;
+                    }
+                    return;
+                }
+
+                // Get audio data
+                let inputData;
+                if (typeof this.analyserNode.getFloatTimeDomainData === 'function') {
+                    this.analyserNode.getFloatTimeDomainData(dataArray);
+                    inputData = new Float32Array(dataArray);
+                } else {
+                    const byteArray = new Uint8Array(this.analyserNode.fftSize);
+                    this.analyserNode.getByteTimeDomainData(byteArray);
+                    inputData = new Float32Array(this.analyserNode.fftSize);
+                    for (let i = 0; i < this.analyserNode.fftSize; i++) {
+                        inputData[i] = (byteArray[i] - 128) / 128.0;
+                    }
+                }
+
+                const rms = this.calculateRMS(inputData);
+
+                // Check for speech-like interruption
+                if (rms >= this.minRMSForRecording && rms > 0.05) {
+                    // Get frequency data for speech detection
+                    const fftSize = 2048;
+                    const freqBufferLength = this.analyserNode.frequencyBinCount;
+                    const freqDataArray = new Float32Array(freqBufferLength);
+                    this.analyserNode.getFloatFrequencyData(freqDataArray);
+
+                    const sampleRate = this.audioContext.sampleRate;
+                    const speechEnergy = this.calculateSpeechFrequencyEnergy(freqDataArray, sampleRate);
+                    const totalEnergy = this.calculateTotalEnergy(freqDataArray);
+                    const speechRatio = totalEnergy > 0 ? speechEnergy / totalEnergy : 0;
+
+                    // Check if this looks like human speech
+                    const isSpeechLike = (
+                        rms >= this.minRMSForRecording &&
+                        speechRatio >= this.speechFreqThreshold &&
+                        this.hasSpeechCharacteristics(freqDataArray, sampleRate, rms)
+                    );
+
+                    if (isSpeechLike) {
+                        console.log('🛑 User interruption detected while waiting for response!');
+                        this.handleInterruptionWhileWaiting();
+                        return;
+                    }
+                }
+
+                // Continue monitoring
+                this.interruptionMonitorId = requestAnimationFrame(checkInterruption);
+            };
+
+            this.interruptionMonitorId = requestAnimationFrame(checkInterruption);
+        }
+
+        handleInterruptionWhileWaiting() {
+            console.log('🛑 Handling interruption while waiting for response');
+
+            // Stop monitoring
+            if (this.interruptionMonitorId) {
+                cancelAnimationFrame(this.interruptionMonitorId);
+                this.interruptionMonitorId = null;
+            }
+
+            // Cancel waiting state
+            this.isWaitingForResponse = false;
+            this.isProcessingAudio = false;
+
+            // Hide checkmark, show waveform
+            this.updateVoiceButtonState();
+
+            // Start recording the interruption
+            this.startVoiceRecording();
+
+            // Show status
+            this.showVoiceStatus('Listening...', 'processing');
         }
 
         async sendMessage(questionOverride = null) {
@@ -1351,38 +3174,39 @@
             // Add user message
             this.addMessage('user', question);
 
-            // Show loading
-            this.showLoading();
-
-
             // Create assistant message container for streaming
             const messagesContainer = document.getElementById('chatbot-messages');
             const messageDiv = document.createElement('div');
             messageDiv.className = 'chatbot-message chatbot-message-assistant chatbot-streaming';
 
-            // Show thinking indicator immediately
-            const thinkingIndicator = document.createElement('div');
-            thinkingIndicator.className = 'chatbot-thinking-indicator';
-            thinkingIndicator.innerHTML = '<span class="chatbot-thinking-dots"><span></span><span></span><span></span></span><span class="chatbot-thinking-text">Thinking...</span>';
-            messageDiv.appendChild(thinkingIndicator);
-
-            // Create content div (hidden initially)
+            // Create content div
             const contentDiv = document.createElement('div');
             contentDiv.className = 'chatbot-message-content';
-            contentDiv.style.display = 'none';
             messageDiv.appendChild(contentDiv);
+
+            // Show typing indicator immediately (modern UX - just dots, no text)
+            const typingIndicator = document.createElement('div');
+            typingIndicator.className = 'chatbot-typing-indicator';
+            typingIndicator.innerHTML = '<span class="typing-dots"><span></span><span></span><span></span></span>';
+            messageDiv.appendChild(typingIndicator);
 
             messagesContainer.appendChild(messageDiv);
             let fullAnswer = '';
             let sources = null; // Keep for reference but don't display
             let images = null;
             let progressBar = null;
-            let typingIndicator = null;
             let lastScrollTime = 0;
 
             try {
                 // Use streaming endpoint
-                const response = await fetch(`${this.apiUrl}/api/chat/stream`, {
+                const requestUrl = `${this.apiUrl}/api/chat/stream`;
+                // Validate URL before making request
+                if (!requestUrl || requestUrl === '/api/chat/stream' || requestUrl.startsWith('//')) {
+                    console.error('Invalid API URL detected:', this.apiUrl, '-> Request URL:', requestUrl);
+                    throw new Error('Invalid API URL configuration. Please check the chatbot widget configuration.');
+                }
+                console.log('Making request to:', requestUrl);
+                const response = await fetch(requestUrl, {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
@@ -1407,182 +3231,175 @@
                     throw new Error(errorDetail);
                 }
 
-                // Check if response is streaming (text/event-stream) or JSON
-                const contentType = response.headers.get('content-type');
-                if (contentType && contentType.includes('text/event-stream')) {
-                    // Read stream
-                    const reader = response.body.getReader();
-                    const decoder = new TextDecoder();
-                    let buffer = '';
+                // Hide searching indicator
+                this.hideSearching();
 
-                    while (true) {
-                        const { done, value } = await reader.read();
-                        if (done) {
-                            // Stream ended - make sure loading is hidden
-                            this.hideLoading();
-                            this.hideSearching();
-                            break;
-                        }
+                // Read stream
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
 
-                        buffer += decoder.decode(value, { stream: true });
-                        const lines = buffer.split('\n');
-                        buffer = lines.pop(); // Keep incomplete line in buffer
+                streamLoop: while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
 
-                        for (const line of lines) {
-                            if (line.startsWith('data: ')) {
-                                try {
-                                    const data = JSON.parse(line.slice(6));
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop(); // Keep incomplete line in buffer
 
-                                    if (data.type === 'searching') {
-                                        // Update searching message
-                                        this.showSearching(data.message || 'Searching...');
-                                    }
-                                    else if (data.type === 'hide_searching') {
-                                        // Hide searching message (when fallback is shown)
-                                        this.hideSearching();
-                                    }
-                                    else if (data.type === 'sources_found') {
-                                        // Hide searching - sources are no longer displayed
-                                        this.hideSearching();
-                                        sources = data.sources; // Store for reference but don't display
-                                        // Sources display removed - not showing retrieved sources anymore
-                                    }
-                                    else if (data.type === 'typing') {
-                                        // Remove thinking indicator when typing starts
-                                        const thinkingIndicator = messageDiv.querySelector('.chatbot-thinking-indicator');
-                                        if (thinkingIndicator) {
-                                            thinkingIndicator.remove();
-                                            contentDiv.style.display = 'block';
-                                        }
+                    for (const line of lines) {
+                        if (line.startsWith('data: ')) {
+                            try {
+                                const data = JSON.parse(line.slice(6));
 
-                                        // Show typing indicator
-                                        if (!typingIndicator) {
-                                            typingIndicator = document.createElement('div');
-                                            typingIndicator.className = 'chatbot-typing-indicator';
-                                            typingIndicator.innerHTML = '<span class="typing-dots"><span></span><span></span><span></span></span>';
-                                            messageDiv.insertBefore(typingIndicator, contentDiv);
-                                        }
-                                    }
-                                    else if (data.type === 'token') {
-                                        // Remove thinking indicator when first token arrives
-                                        const thinkingIndicator = messageDiv.querySelector('.chatbot-thinking-indicator');
-                                        if (thinkingIndicator) {
-                                            thinkingIndicator.remove();
-                                            contentDiv.style.display = 'block';
-                                        }
-
-                                        // Remove typing indicator when first token arrives
-                                        if (typingIndicator) {
-                                            typingIndicator.remove();
-                                            typingIndicator = null;
-                                        }
-
-                                        // Sources are no longer displayed - removed
-
-                                        // Append token to answer
-                                        fullAnswer += data.chunk;
-                                        contentDiv.innerHTML = this.formatMessage(fullAnswer) + '<span class="chatbot-cursor">▌</span>';
-
-                                        // Smooth auto-scroll (throttled)
-                                        const now = Date.now();
-                                        if (now - lastScrollTime > 50) { // Scroll every 50ms max
-                                            messagesContainer.scrollTop = messagesContainer.scrollHeight;
-                                            lastScrollTime = now;
-                                        }
-                                    }
-                                    else if (data.type === 'progress') {
-                                        // Update progress bar
-                                        if (!progressBar) {
-                                            progressBar = document.createElement('div');
-                                            progressBar.className = 'chatbot-progress-bar';
-                                            progressBar.innerHTML = '<div class="chatbot-progress-fill"></div>';
-                                            messageDiv.insertBefore(progressBar, contentDiv);
-                                        }
-                                        const progressFill = progressBar.querySelector('.chatbot-progress-fill');
-                                        if (progressFill) {
-                                            progressFill.style.width = `${data.progress}%`;
-                                        }
-                                    }
-                                    else if (data.type === 'done') {
-                                        // Remove thinking indicator if still showing
-                                        const thinkingIndicator = messageDiv.querySelector('.chatbot-thinking-indicator');
-                                        if (thinkingIndicator) {
-                                            thinkingIndicator.remove();
-                                            contentDiv.style.display = 'block';
-                                        }
-
-                                        // Remove cursor and typing indicator
-                                        if (typingIndicator) {
-                                            typingIndicator.remove();
-                                        }
-                                        contentDiv.innerHTML = this.formatMessage(fullAnswer);
-
-                                        // Hide progress bar
-                                        if (progressBar) {
-                                            progressBar.remove();
-                                        }
-
-                                        // Sources are no longer displayed - removed
-                                        // if (data.sources && !sources) {
-                                        //     sources = data.sources;
-                                        //     if (sources && sources.length > 0) {
-                                        //         sourcesDiv = this.createSourcesDiv(sources);
-                                        //         messageDiv.insertBefore(sourcesDiv, contentDiv);
-                                        //     }
-                                        // }
-
-                                        // Add images if available
-                                        if (data.cottage_images) {
-                                            images = data.cottage_images;
-                                            this.addImagesToMessage(messageDiv, images);
-                                        }
-
-                                        // Add follow-up actions if available
-                                        if (data.follow_up_actions) {
-                                            this.renderFollowUpActions(messageDiv, data.follow_up_actions);
-                                        }
-
-                                        messageDiv.classList.remove('chatbot-streaming');
-                                        this.messages.push({ role: 'assistant', content: fullAnswer });
-
-                                        // CRITICAL: Hide loading to allow next query
-                                        this.hideLoading();
-                                        this.hideSearching();
-
-                                        // Final scroll
-                                        messagesContainer.scrollTop = messagesContainer.scrollHeight;
-                                    }
-                                    else if (data.type === 'error') {
-                                        throw new Error(data.message);
-                                    }
-                                } catch (e) {
-                                    console.error('Error parsing SSE data:', e, line);
+                                if (data.type === 'searching') {
+                                    // Update searching message
+                                    this.showSearching(data.message || 'Searching...');
                                 }
+                                else if (data.type === 'hide_searching') {
+                                    // Hide searching message (when fallback is shown)
+                                    this.hideSearching();
+                                }
+                                else if (data.type === 'sources_found') {
+                                    // Hide searching - sources are no longer displayed
+                                    this.hideSearching();
+                                    sources = data.sources; // Store for reference but don't display
+                                    // Sources display removed - not showing retrieved sources anymore
+                                }
+                                else if (data.type === 'typing') {
+                                    // Typing indicator already shown, just ensure content is ready
+                                    contentDiv.style.display = 'block';
+                                }
+                                else if (data.type === 'token') {
+                                    // Remove typing indicator when first token arrives
+                                    const currentTypingIndicator = messageDiv.querySelector('.chatbot-typing-indicator');
+                                    if (currentTypingIndicator) {
+                                        currentTypingIndicator.remove();
+                                    }
+
+                                    // Show content div
+                                    contentDiv.style.display = 'block';
+
+                                    fullAnswer += data.chunk;
+                                    contentDiv.innerHTML = this.formatMessage(fullAnswer) + '<span class="chatbot-cursor">▌</span>';
+
+                                    // Smooth auto-scroll (throttled)
+                                    const now = Date.now();
+                                    if (now - lastScrollTime > 50) { // Scroll every 50ms max
+                                        messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                                        lastScrollTime = now;
+                                    }
+                                }
+                                else if (data.type === 'finish') {
+                                    // This is handled by the 'done' event, but we can use this for logging
+                                    console.log('OpenAI stream finished:', data.finish_reason);
+                                }
+                                else if (data.type === 'progress') {
+                                    // Update progress bar
+                                    if (!progressBar) {
+                                        progressBar = document.createElement('div');
+                                        progressBar.className = 'chatbot-progress-bar';
+                                        progressBar.innerHTML = '<div class="chatbot-progress-fill"></div>';
+                                        messageDiv.insertBefore(progressBar, contentDiv);
+                                    }
+                                    const progressFill = progressBar.querySelector('.chatbot-progress-fill');
+                                    if (progressFill) {
+                                        progressFill.style.width = `${data.progress}%`;
+                                    }
+                                }
+                                else if (data.type === 'done') {
+                                    // Remove typing indicator if still showing
+                                    const currentTypingIndicator = messageDiv.querySelector('.chatbot-typing-indicator');
+                                    if (currentTypingIndicator) {
+                                        currentTypingIndicator.remove();
+                                    }
+
+                                    // Remove cursor
+                                    const cursor = contentDiv.querySelector('.chatbot-cursor');
+                                    if (cursor) {
+                                        cursor.remove();
+                                    }
+                                    contentDiv.innerHTML = this.formatMessage(fullAnswer);
+
+                                    // Hide progress bar
+                                    if (progressBar) {
+                                        progressBar.remove();
+                                    }
+
+                                    // Sources are no longer displayed - removed
+                                    // if (data.sources && !sources) {
+                                    //     sources = data.sources;
+                                    //     if (sources && sources.length > 0) {
+                                    //         sourcesDiv = this.createSourcesDiv(sources);
+                                    //         messageDiv.insertBefore(sourcesDiv, contentDiv);
+                                    //     }
+                                    // }
+
+                                    // Add images if available
+                                    if (data.cottage_images) {
+                                        images = data.cottage_images;
+                                        this.addImagesToMessage(messageDiv, images);
+                                    }
+
+                                    // Add follow-up actions if available
+                                    if (data.follow_up_actions) {
+                                        this.renderFollowUpActions(messageDiv, data.follow_up_actions);
+                                    }
+
+                                    messageDiv.classList.remove('chatbot-streaming');
+                                    this.messages.push({ role: 'assistant', content: fullAnswer });
+
+                                    // Final scroll
+                                    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+
+                                    // Break out of stream reading
+                                    break streamLoop;
+                                }
+                                else if (data.type === 'error') {
+                                    // Handle error without throwing to avoid breaking stream
+                                    const errorMsg = data.message || 'An error occurred. Please try again.';
+                                    this.hideSearching();
+
+                                    // Remove any indicators
+                                    const currentTypingIndicator = messageDiv.querySelector('.chatbot-typing-indicator');
+                                    if (currentTypingIndicator) currentTypingIndicator.remove();
+                                    if (progressBar) progressBar.remove();
+
+                                    // Show error message
+                                    contentDiv.style.display = 'block';
+                                    contentDiv.innerHTML = this.formatMessage(errorMsg);
+                                    messageDiv.classList.remove('chatbot-streaming');
+
+                                    // Store question for retry
+                                    this.lastQuestion = question;
+
+                                    // Add retry button
+                                    const retryBtn = document.createElement('button');
+                                    retryBtn.className = 'chatbot-retry-btn';
+                                    retryBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M3 21v-5h5"></path></svg> Retry';
+                                    retryBtn.onclick = () => {
+                                        messageDiv.remove();
+                                        this.sendMessage(question);
+                                    };
+                                    messageDiv.appendChild(retryBtn);
+
+                                    // Break out of stream reading
+                                    break streamLoop;
+                                }
+                            } catch (e) {
+                                console.error('Error parsing SSE data:', e, line);
                             }
                         }
                     }
-                } else {
-                    // Handle JSON response (non-streaming)
-                    const data = await response.json();
-                    console.log('API Response:', data);
-                    console.log('Cottage images:', data.cottage_images);
-                    this.hideLoading();
-                    this.addMessage(
-                        'assistant',
-                        data.answer,
-                        data.sources,
-                        data.cottage_images || null
-                    );
                 }
+
             } catch (error) {
                 console.error('Error sending message:', error);
-                this.hideLoading();
                 this.hideSearching();
 
                 // Remove any indicators
-                const thinkingIndicator = messageDiv.querySelector('.chatbot-thinking-indicator');
-                if (thinkingIndicator) thinkingIndicator.remove();
-                if (typingIndicator) typingIndicator.remove();
+                const currentTypingIndicator = messageDiv.querySelector('.chatbot-typing-indicator');
+                if (currentTypingIndicator) currentTypingIndicator.remove();
                 if (progressBar) progressBar.remove();
 
                 // Show error with retry button
@@ -1610,1509 +3427,68 @@
                 messageDiv.appendChild(retryBtn);
             }
         }
-
-        // ==================== Voice Recording Methods ====================
-
-        async toggleRecording() {
-            // Toggle recording: start if not recording, stop if recording
-            if (this.isRecording) {
-                await this.stopRecording();
-            } else {
-                await this.startRecording();
-            }
-        }
-
-        async startRecording() {
-            // If already recording, reset state but don't reinitialize everything
-            if (this.isRecording && this.audioContext && this.audioContext.state === 'running') {
-                // Reset state for new recording session
-                this.audioBuffer = [];
-                this.voiceDetected = false;
-                this.isProcessingAudio = false;
-                this.isWaitingForResponse = false;
-                this.recordingStartTime = Date.now();
-                console.log('🔄 Recording already active - resetting state for new session');
-                return;
-            }
-
-            try {
-                // Get audio stream
-                if (!this.audioStream) {
-                    this.audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-                }
-
-                this.isRecording = true;
-                this.recordingStartTime = Date.now();
-
-                // Update UI
-                const voiceBtn = document.getElementById('chatbot-voice');
-                if (voiceBtn) {
-                    voiceBtn.classList.add('recording');
-                }
-
-                // Hide welcome screen when voice conversation starts (same as text)
-                this.hideWelcomeScreen();
-
-                // Show "Listening..." message in chat
-                this.showListeningMessage();
-
-                // Initialize WebSocket connection if not already connected
-                if (!this.websocket || this.websocket.readyState !== WebSocket.OPEN) {
-                    await this.connectWebSocket();
-                }
-
-                // Initialize Web Audio API
-                if (!this.audioContext) {
-                    this.audioContext = new (window.AudioContext || window.webkitAudioContext)();
-                }
-
-                // Resume audio context if suspended
-                if (this.audioContext.state === 'suspended') {
-                    await this.audioContext.resume();
-                }
-
-                // Create audio source from stream
-                const source = this.audioContext.createMediaStreamSource(this.audioStream);
-
-                // Create FFT analyzer for frequency analysis (if not already created)
-                if (!this.fftAnalyzer) {
-                    this.fftAnalyzer = this.audioContext.createAnalyser();
-                    this.fftAnalyzer.fftSize = this.fftSize;
-                    this.fftAnalyzer.smoothingTimeConstant = 0.3;
-                }
-
-                // Connect source to analyzer for frequency analysis
-                source.connect(this.fftAnalyzer);
-
-                // Create script processor to capture audio data
-                const bufferSize = 4096;
-                this.audioProcessor = this.audioContext.createScriptProcessor(bufferSize, 1, 1);
-
-                // Connect source to processor for audio capture
-                source.connect(this.audioProcessor);
-                this.audioProcessor.connect(this.audioContext.destination);
-
-                // Clear audio buffer
-                this.audioBuffer = [];
-                this.voiceDetected = false;
-
-                // Reset calibration and voice history for new recording session
-                this.backgroundNoiseLevel = 0.0;
-                this.noiseSamples = [];
-                this.isCalibrating = true;
-                this.voiceHistory = [];
-                this.realTimeTranscript = '';
-                this.interimTranscript = '';
-                this.interruptionSpeechHistory = [];
-
-                // Initialize Web Speech API for real-time word detection
-                this.initSpeechRecognition();
-
-                // Process audio data
-                this.audioProcessor.onaudioprocess = (event) => {
-                    // Always process audio if recording (even during TTS for interruption detection)
-                    if (!this.isRecording) {
-                        return;
-                    }
-
-                    const inputData = event.inputBuffer.getChannelData(0);
-
-                    // Advanced voice detection to filter out noise
-                    const voiceCheck = this.detectHumanSpeech(inputData);
-
-                    // If TTS is playing, only check for user interruption (don't collect audio into buffer)
-                    // This prevents the agent from listening to its own voice
-                    // IMPORTANT: Audio processor must continue running during TTS to detect interruptions
-                    if (this.isPlayingTTS) {
-                        // Debug: Log occasionally to confirm audio processor is running during TTS
-                        if (Math.random() < 0.01) { // Log 1% of the time to avoid spam
-                            console.log('🔍 Audio processor active during TTS - checking for interruptions...');
-                        }
-                        // STRICT interruption detection during TTS - ONLY accept confirmed human speech
-                        // This prevents interrupting on random noise/voices
-                        const currentTime = Date.now();
-
-                        // ONLY check for confirmed human speech - reject all noise/random voices
-                        const isConfirmedSpeech = voiceCheck.isHumanSpeech && voiceCheck.confidence >= 0.35; // Lowered slightly for responsiveness
-                        const hasGoodRMS = voiceCheck.rms > 0.04; // Minimum RMS for valid speech
-
-                        // Debug logging (only occasionally to avoid spam)
-                        if (isConfirmedSpeech) {
-                            if (Math.random() < 0.2) { // Log 20% of the time when speech detected
-                                console.log('🔍 Interruption check - RMS:', voiceCheck.rms.toFixed(4), 'isHumanSpeech:', voiceCheck.isHumanSpeech, 'confidence:', voiceCheck.confidence.toFixed(2));
-                            }
-                        }
-
-                        // ONLY process if it's confirmed human speech with good RMS
-                        if (isConfirmedSpeech && hasGoodRMS) {
-                            // Add to interruption speech history
-                            this.interruptionSpeechHistory.push({
-                                time: currentTime,
-                                rms: voiceCheck.rms,
-                                confidence: voiceCheck.confidence,
-                                isHumanSpeech: voiceCheck.isHumanSpeech
-                            });
-
-                            // Remove old history (older than 0.6 seconds - faster response)
-                            this.interruptionSpeechHistory = this.interruptionSpeechHistory.filter(
-                                entry => currentTime - entry.time < 600
-                            );
-
-                            // Interrupt immediately if:
-                            // 1. High energy confirmed speech (RMS > 0.05 and isHumanSpeech), OR
-                            // 2. At least 1 confirmed speech detection with good confidence (>= 0.40)
-                            const highEnergyInterrupt = voiceCheck.rms > 0.05 && voiceCheck.isHumanSpeech && voiceCheck.confidence >= 0.40;
-                            const sustainedSpeech = this.interruptionSpeechHistory.length >= 1 && voiceCheck.confidence >= 0.40;
-
-                            if (highEnergyInterrupt || sustainedSpeech) {
-                                // Calculate average confidence
-                                const avgConfidence = this.interruptionSpeechHistory.length > 0
-                                    ? this.interruptionSpeechHistory.reduce(
-                                        (sum, entry) => sum + entry.confidence, 0
-                                    ) / this.interruptionSpeechHistory.length
-                                    : voiceCheck.confidence;
-
-                                console.log('🛑 User interruption detected during TTS playback - RMS:', voiceCheck.rms.toFixed(4), 'Confidence:', avgConfidence.toFixed(2), 'Detections:', this.interruptionSpeechHistory.length, 'stopping agent speech');
-                                this.cancelProcessing();
-                                // Start collecting new audio from this point
-                                const buffer = new Float32Array(inputData.length);
-                                buffer.set(inputData);
-                                this.audioBuffer = [buffer];
-                                this.voiceDetected = true;
-                                this.interruptionSpeechHistory = []; // Reset after interruption
-                                this.startSilenceTimer();
-                                // Exit early - don't return, continue to collect audio
-                            }
-                        } else {
-                            // Not confirmed human speech - clear interruption history if no activity for a while
-                            if (this.interruptionSpeechHistory.length > 0) {
-                                const lastDetection = this.interruptionSpeechHistory[this.interruptionSpeechHistory.length - 1];
-                                if (currentTime - lastDetection.time > 300) {
-                                    // Clear if no activity for 300ms (faster clearing)
-                                    this.interruptionSpeechHistory = [];
-                                }
-                            }
-                        }
-                        // Don't collect audio during TTS - prevents listening to own voice
-                        return;
-                    }
-
-                    // Don't collect audio if waiting for LLM response (but still process for interruption)
-                    if (this.isWaitingForResponse) {
-                        return;
-                    }
-
-                    // Normal recording mode - collect audio and detect voice
-                    const buffer = new Float32Array(inputData.length);
-                    buffer.set(inputData);
-                    this.audioBuffer.push(buffer);
-
-                    // MUCH MORE LENIENT: Set voiceDetected if:
-                    // 1. Confirmed human speech (isHumanSpeech && confidence >= 0.30 && RMS > 0.03), OR
-                    // 2. High RMS (>= 0.05) - indicates significant sound/voice, OR
-                    // 3. Moderate RMS (>= 0.03) with any confidence - allows quieter speech
-                    const isConfirmedHumanSpeech = voiceCheck.isHumanSpeech && voiceCheck.confidence >= 0.30 && voiceCheck.rms > 0.03;
-                    const hasHighRMS = voiceCheck.rms >= 0.05; // High RMS indicates voice
-                    const hasModerateRMS = voiceCheck.rms >= 0.03; // Moderate RMS with any confidence
-
-                    if (isConfirmedHumanSpeech || hasHighRMS || hasModerateRMS) {
-                        this.voiceDetected = true;
-                        this.consecutiveNoiseCount = 0; // Reset noise counter when speech detected
-                        const totalSamples = this.audioBuffer.reduce((sum, buf) => sum + buf.length, 0);
-                        const duration = totalSamples / this.audioContext.sampleRate;
-                        const reason = isConfirmedHumanSpeech ? 'confirmed' : (hasHighRMS ? 'high RMS' : 'moderate RMS');
-                        console.log('🎤 Human speech detected - Confidence:', voiceCheck.confidence.toFixed(2), 'RMS:', voiceCheck.rms.toFixed(4), 'duration:', duration.toFixed(2), 's', `(${reason})`);
-
-                        // Restart silence timer on meaningful voice
-                        if (!this.isProcessingAudio) {
-                            this.startSilenceTimer();
-                        }
-                    } else if (voiceCheck.rms > 0.01) {
-                        // There's some sound but it's not human speech
-                        this.consecutiveNoiseCount++;
-
-                        // Only log noise occasionally to reduce console spam:
-                        // - First noise detection
-                        // - Every 50th noise detection
-                        // - When noise type changes
-                        // - When noise stops (after 10 consecutive detections)
-                        const shouldLog =
-                            this.consecutiveNoiseCount === 1 ||
-                            this.consecutiveNoiseCount % 50 === 0 ||
-                            this.lastNoiseType !== voiceCheck.noiseType ||
-                            (this.consecutiveNoiseCount === 10);
-
-                        if (shouldLog) {
-                            if (this.consecutiveNoiseCount === 1) {
-                                console.log('🔇 Background noise detected:', voiceCheck.noiseType, '(suppressing further noise logs)');
-                            } else if (this.consecutiveNoiseCount % 50 === 0) {
-                                console.log('🔇 Still detecting noise:', voiceCheck.noiseType, `(${this.consecutiveNoiseCount} consecutive)`);
-                            } else if (this.lastNoiseType !== voiceCheck.noiseType) {
-                                console.log('🔇 Noise type changed:', this.lastNoiseType, '→', voiceCheck.noiseType);
-                            }
-                        }
-
-                        this.lastNoiseType = voiceCheck.noiseType;
-                    } else {
-                        // Very quiet - reset noise counter
-                        if (this.consecutiveNoiseCount > 0) {
-                            this.consecutiveNoiseCount = 0;
-                            this.lastNoiseType = null;
-                        }
-                    }
-                };
-
-                // Connect audio nodes
-                // Note: We connect processor to destination for monitoring, but will disconnect during TTS
-                source.connect(this.audioProcessor);
-                this.audioProcessor.connect(this.audioContext.destination);
-
-                // Store source for later disconnection during TTS
-                this.audioSource = source;
-
-                // Start silence detection after a short delay
-                setTimeout(() => {
-                    if (this.isRecording && !this.isProcessingAudio) {
-                        this.startSilenceTimer();
-                    }
-                }, 500);
-
-            } catch (error) {
-                console.error('Error starting recording:', error);
-                this.isRecording = false;
-                alert('Could not access microphone. Please check permissions.');
-            }
-        }
-
-        async stopRecording() {
-            // Clear silence timer first to prevent processing
-            if (this.silenceTimer) {
-                clearTimeout(this.silenceTimer);
-                this.silenceTimer = null;
-            }
-
-            // Stop speech recognition
-            if (this.speechRecognition) {
-                this.speechRecognition.stop();
-                this.speechRecognition = null;
-            }
-
-            // Disconnect audio processor (but don't process audio - user manually stopped)
-            if (this.audioProcessor) {
-                this.audioProcessor.disconnect();
-                this.audioProcessor = null;
-            }
-
-            // Clear audio buffer since user manually stopped
-            this.audioBuffer = [];
-
-            // Stop stream tracks
-            if (this.audioStream) {
-                this.audioStream.getTracks().forEach(track => track.stop());
-                this.audioStream = null;
-            }
-
-            this.isRecording = false;
-
-            const voiceBtn = document.getElementById('chatbot-voice');
-            if (voiceBtn) {
-                voiceBtn.classList.remove('recording');
-            }
-
-            // Hide listening message and clear transcript
-            this.hideListeningMessage();
-            this.clearRealTimeTranscript();
-        }
-
-        async restartRecording() {
-            if (!this.isRecording) {
-                return;
-            }
-
-            // Don't restart if we're still waiting for response
-            if (this.isWaitingForResponse) {
-                console.log('⚠️ Cannot restart recording - still waiting for response');
-                return;
-            }
-
-            // Clear previous audio buffer and reset voice detection state
-            this.audioBuffer = [];
-            this.voiceDetected = false;
-            this.isProcessingAudio = false;
-
-            // Small delay to ensure audio context is ready
-            await new Promise(resolve => setTimeout(resolve, 100));
-
-            // If audio context is still active, just restart silence timer
-            if (this.audioContext && this.audioContext.state === 'running') {
-                this.startSilenceTimer();
-                console.log('🔄 Recording already active, restarted silence timer');
-            } else {
-                // Need to restart recording
-                console.log('🔄 Restarting recording...');
-                await this.startRecording();
-            }
-        }
-
-        startSilenceTimer() {
-            if (this.silenceTimer) {
-                clearTimeout(this.silenceTimer);
-            }
-
-            // Don't start silence timer if TTS is playing (unless we just interrupted)
-            // If voiceDetected is true, it means user interrupted, so allow timer
-            if (this.isPlayingTTS && !this.voiceDetected) {
-                console.log('⚠️ Cannot start silence timer - TTS is playing');
-                return;
-            }
-
-            this.silenceTimer = setTimeout(() => {
-                console.log('⏰ Silence timer fired after 2 seconds');
-
-                // Only process if:
-                // 1. We have audio buffers
-                // 2. We have enough audio data (at least 0.5 seconds)
-                // 3. We're not already processing
-                // 4. TTS is not playing (don't process during agent speech)
-                // Note: We'll check voice detection in handleSilenceDetected, but allow processing if we have reasonable audio
-                if (this.audioBuffer.length > 0 && !this.isProcessingAudio && !this.isPlayingTTS) {
-                    const totalSamples = this.audioBuffer.reduce((sum, buf) => sum + buf.length, 0);
-                    const minSamples = this.audioContext ? (this.audioContext.sampleRate * 0.5) : 16000; // At least 0.5 seconds
-                    const duration = totalSamples / (this.audioContext ? this.audioContext.sampleRate : 16000);
-
-                    // Calculate average RMS of audio buffers to check if there's reasonable audio
-                    let totalRMS = 0;
-                    let rmsCount = 0;
-                    for (const buf of this.audioBuffer) {
-                        const rms = this.calculateRMS(buf);
-                        totalRMS += rms;
-                        rmsCount++;
-                    }
-                    const avgRMS = rmsCount > 0 ? totalRMS / rmsCount : 0;
-
-                    console.log('📊 Audio stats:', {
-                        buffers: this.audioBuffer.length,
-                        totalSamples: totalSamples,
-                        duration: duration.toFixed(2) + 's',
-                        voiceDetected: this.voiceDetected,
-                        avgRMS: avgRMS.toFixed(4),
-                        minRequired: minSamples
-                    });
-
-                    // Process if we have enough audio AND either:
-                    // 1. Voice was detected, OR
-                    // 2. Average RMS is reasonable (>= 0.02) - indicates there was some sound
-                    if (totalSamples >= minSamples && (this.voiceDetected || avgRMS >= 0.02)) {
-                        console.log('🔇 2 seconds of silence detected, processing audio...', this.audioBuffer.length, 'buffers, total samples:', totalSamples, 'voiceDetected:', this.voiceDetected, 'avgRMS:', avgRMS.toFixed(4));
-                        this.handleSilenceDetected();
-                    } else {
-                        console.log('⚠️ Silence detected but:', {
-                            totalSamples: totalSamples,
-                            minRequired: minSamples,
-                            voiceDetected: this.voiceDetected,
-                            avgRMS: avgRMS.toFixed(4),
-                            reason: totalSamples < minSamples ? 'audio too short (need 0.5s)' : (avgRMS < 0.02 ? 'RMS too low (likely silence)' : 'no voice detected')
-                        });
-                        // Reset and continue recording
-                        this.audioBuffer = [];
-                        this.voiceDetected = false;
-                        if (this.isRecording && !this.isProcessingAudio) {
-                            this.startSilenceTimer(); // Restart timer
-                        }
-                    }
-                } else {
-                    console.log('⚠️ Silence timer fired but not processing:', {
-                        buffers: this.audioBuffer.length,
-                        processing: this.isProcessingAudio,
-                        recording: this.isRecording,
-                        voiceDetected: this.voiceDetected,
-                        isPlayingTTS: this.isPlayingTTS
-                    });
-                    // Reset if no voice was detected and no reasonable audio
-                    if (!this.voiceDetected && this.audioBuffer.length > 0) {
-                        // Check RMS before clearing
-                        let totalRMS = 0;
-                        for (const buf of this.audioBuffer) {
-                            totalRMS += this.calculateRMS(buf);
-                        }
-                        const avgRMS = this.audioBuffer.length > 0 ? totalRMS / this.audioBuffer.length : 0;
-                        if (avgRMS < 0.02) {
-                            this.audioBuffer = [];
-                        }
-                    } else if (!this.voiceDetected) {
-                        this.audioBuffer = [];
-                    }
-                    // Restart timer if we're still recording and not processing
-                    if (this.isRecording && !this.isProcessingAudio) {
-                        console.log('🔄 Restarting silence timer...');
-                        this.startSilenceTimer();
-                    }
-                }
-                this.silenceTimer = null;
-            }, 2000);
-        }
-
-        handleSilenceDetected() {
-            // Don't process if we're waiting for a response
-            if (this.isWaitingForResponse) {
-                console.log('⚠️ Silence detected but waiting for response, ignoring...');
-                return;
-            }
-
-            // If processing, cancel it and restart listening
-            if (this.isProcessingAudio) {
-                console.log('🛑 User interruption detected - stopping agent and processing');
-                this.cancelProcessing();
-                return;
-            }
-
-            // Process if we have audio buffers (voice detection will be checked in processAudioChunks)
-            if (this.audioBuffer.length === 0) {
-                console.log('⚠️ Silence detected but no audio buffers to process');
-                // Reset and continue
-                this.audioBuffer = [];
-                this.voiceDetected = false;
-                return;
-            }
-
-            // Calculate average RMS to verify there's reasonable audio
-            let totalRMS = 0;
-            for (const buf of this.audioBuffer) {
-                totalRMS += this.calculateRMS(buf);
-            }
-            const avgRMS = this.audioBuffer.length > 0 ? totalRMS / this.audioBuffer.length : 0;
-
-            // Process if we have reasonable audio (RMS >= 0.02) even if voiceDetected is false
-            // The validation in processAudioChunks will do the final check
-            if (avgRMS < 0.02 && !this.voiceDetected) {
-                console.log('⚠️ Silence detected but audio RMS too low:', avgRMS.toFixed(4), 'voiceDetected:', this.voiceDetected);
-                this.audioBuffer = [];
-                this.voiceDetected = false;
-                return;
-            }
-
-            // Process audio directly (Web Audio API doesn't need to stop like MediaRecorder)
-            console.log('🛑 Processing audio from Web Audio API...');
-            console.log('📊 Pre-processing check - voiceDetected:', this.voiceDetected, 'buffers:', this.audioBuffer.length, 'avgRMS:', avgRMS.toFixed(4));
-            this.processAudioChunks();
-        }
-
-        // Calibrate background noise during first 2 seconds
-        calibrateBackgroundNoise(audioData) {
-            if (this.isCalibrating && this.noiseSamples.length < 100) {
-                const rms = this.calculateRMS(audioData);
-                this.noiseSamples.push(rms);
-
-                if (this.noiseSamples.length >= 100) {
-                    // Calculate median noise level (more robust than mean)
-                    const sorted = [...this.noiseSamples].sort((a, b) => a - b);
-                    this.backgroundNoiseLevel = sorted[50]; // Median
-                    this.isCalibrating = false;
-                    console.log('🎯 Background noise calibrated:', this.backgroundNoiseLevel.toFixed(4));
-                }
-            }
-        }
-
-        // Calculate RMS (Root Mean Square) energy
-        calculateRMS(audioData) {
-            if (!audioData || audioData.length === 0) return 0.0;
-            let sum = 0;
-            for (let i = 0; i < audioData.length; i++) {
-                sum += audioData[i] * audioData[i];
-            }
-            return Math.sqrt(sum / audioData.length);
-        }
-
-        // Calculate frequency features using AnalyserNode if available, otherwise use autocorrelation
-        calculateFrequencyFeatures(audioData, sampleRate) {
-            const features = {
-                speechBandEnergy: 0.0,
-                totalEnergy: 0.0,
-                speechRatio: 0.0,
-                spectralCentroid: 0.0,
-                spectralRolloff: 0.0
-            };
-
-            try {
-                // Use AnalyserNode if available and connected
-                // Note: FFT analyzer might not have data yet, so we'll use fallback
-                if (this.fftAnalyzer && this.fftAnalyzer.frequencyBinCount > 0) {
-                    const frequencyData = new Uint8Array(this.fftAnalyzer.frequencyBinCount);
-                    this.fftAnalyzer.getByteFrequencyData(frequencyData);
-
-                    // Check if we actually have data (not all zeros)
-                    const hasData = frequencyData.some(val => val > 0);
-                    if (!hasData) {
-                        // FFT analyzer not receiving data, use fallback
-                        throw new Error('FFT analyzer has no data');
-                    }
-
-                    // Speech energy is concentrated in 300-3400 Hz range
-                    const speechMinFreq = 300;  // Hz
-                    const speechMaxFreq = 3400; // Hz
-                    const fftSize = this.fftAnalyzer.fftSize;
-                    const speechMinBin = Math.floor(speechMinFreq * fftSize / sampleRate);
-                    const speechMaxBin = Math.floor(speechMaxFreq * fftSize / sampleRate);
-
-                    let weightedSum = 0;
-                    let magnitudeSum = 0;
-
-                    for (let i = 0; i < frequencyData.length; i++) {
-                        const magnitude = frequencyData[i];
-                        const frequency = (i * sampleRate) / (fftSize * 2);
-                        features.totalEnergy += magnitude;
-
-                        if (i >= speechMinBin && i <= speechMaxBin) {
-                            features.speechBandEnergy += magnitude;
-                        }
-
-                        weightedSum += frequency * magnitude;
-                        magnitudeSum += magnitude;
-                    }
-
-                    features.speechRatio = features.totalEnergy > 0
-                        ? features.speechBandEnergy / features.totalEnergy
-                        : 0.0;
-                    features.spectralCentroid = magnitudeSum > 0
-                        ? weightedSum / magnitudeSum
-                        : 0.0;
-
-                    // Calculate spectral rolloff (85% of energy)
-                    const rolloffPercent = 0.85;
-                    const targetEnergy = features.totalEnergy * rolloffPercent;
-                    let cumulativeEnergy = 0;
-                    for (let i = 0; i < frequencyData.length; i++) {
-                        cumulativeEnergy += frequencyData[i];
-                        if (cumulativeEnergy >= targetEnergy) {
-                            features.spectralRolloff = (i * sampleRate) / (fftSize * 2);
-                            break;
-                        }
-                    }
-                } else {
-                    // Fallback: Use autocorrelation for fundamental frequency estimation
-                    // This is faster than full DFT and gives reasonable estimates
-                    try {
-                        const autocorr = this.autocorrelation(audioData);
-                        const fundamentalFreq = this.findFundamentalFrequency(autocorr, sampleRate);
-
-                        // Estimate speech features from fundamental frequency
-                        // Speech typically has fundamental frequency 80-300 Hz
-                        if (fundamentalFreq >= 80 && fundamentalFreq <= 300) {
-                            features.speechRatio = 0.6; // Likely speech
-                            features.spectralCentroid = fundamentalFreq * 7; // Approximate (formants are ~7x fundamental)
-                            features.spectralRolloff = fundamentalFreq * 12; // Approximate
-                        } else if (fundamentalFreq > 0) {
-                            // Some frequency detected but not in speech range
-                            features.speechRatio = 0.4; // Moderate likelihood
-                            features.spectralCentroid = fundamentalFreq * 7;
-                            features.spectralRolloff = fundamentalFreq * 12;
-                        } else {
-                            // No clear fundamental frequency - use neutral values
-                            features.speechRatio = 0.5; // Neutral - don't reject
-                            features.spectralCentroid = 1750; // Typical speech
-                            features.spectralRolloff = 3000; // Typical speech
-                        }
-                    } catch (error) {
-                        // If autocorrelation fails, use neutral values (don't reject)
-                        features.speechRatio = 0.5;
-                        features.spectralCentroid = 1750;
-                        features.spectralRolloff = 3000;
-                    }
-                }
-
-            } catch (error) {
-                // Fallback: Simple approximation
-                features.speechRatio = 0.5;
-                features.spectralCentroid = 1750;
-                features.spectralRolloff = 3000;
-            }
-
-            return features;
-        }
-
-        // Autocorrelation for fundamental frequency detection
-        autocorrelation(signal) {
-            const length = signal.length;
-            const autocorr = new Float32Array(length);
-
-            for (let lag = 0; lag < length; lag++) {
-                let sum = 0;
-                for (let i = 0; i < length - lag; i++) {
-                    sum += signal[i] * signal[i + lag];
-                }
-                autocorr[lag] = sum / (length - lag);
-            }
-
-            return autocorr;
-        }
-
-        // Find fundamental frequency from autocorrelation
-        findFundamentalFrequency(autocorr, sampleRate) {
-            // Find first significant peak after the zero-lag peak
-            const minPeriod = Math.floor(sampleRate / 400); // Max 400 Hz
-            const maxPeriod = Math.floor(sampleRate / 80);  // Min 80 Hz
-
-            let maxPeak = 0;
-            let maxPeakIndex = 0;
-
-            for (let i = minPeriod; i < Math.min(maxPeriod, autocorr.length); i++) {
-                if (autocorr[i] > maxPeak) {
-                    maxPeak = autocorr[i];
-                    maxPeakIndex = i;
-                }
-            }
-
-            return maxPeakIndex > 0 ? sampleRate / maxPeakIndex : 0;
-        }
-
-        // Advanced voice detection to filter out noise (button clicks, fan, traffic, etc.)
-        detectHumanSpeech(audioData) {
-            const result = {
-                isHumanSpeech: false,
-                confidence: 0.0,
-                rms: 0.0,
-                noiseType: 'none'
-            };
-
-            if (!audioData || audioData.length === 0) {
-                return result;
-            }
-
-            const sampleRate = this.audioContext ? this.audioContext.sampleRate : 44100;
-            const length = audioData.length;
-
-            // 1. Calculate RMS (Root Mean Square) - basic energy level
-            const rms = this.calculateRMS(audioData);
-            result.rms = rms;
-
-            // Calibrate background noise during first 2 seconds
-            this.calibrateBackgroundNoise(audioData);
-
-            // Use adaptive threshold (5x background noise, minimum 0.03 for better detection)
-            // Lowered minimum to 0.03 to allow short words like "hello" while still filtering noise
-            const adaptiveThreshold = Math.max(0.03, this.backgroundNoiseLevel * 5);
-
-            // Minimum energy threshold - filter out very quiet sounds, clicks, and transient noises
-            if (rms < adaptiveThreshold) {
-                return result; // Too quiet, likely silence or noise
-            }
-
-            // 2. Zero Crossing Rate (ZCR) - speech has higher ZCR than noise
-            let zeroCrossings = 0;
-            for (let i = 1; i < length; i++) {
-                if ((audioData[i] >= 0 && audioData[i - 1] < 0) ||
-                    (audioData[i] < 0 && audioData[i - 1] >= 0)) {
-                    zeroCrossings++;
-                }
-            }
-            const zcr = zeroCrossings / length;
-
-            // Speech typically has ZCR between 0.1 and 0.5
-            // Button clicks have very high ZCR (>0.5) - made stricter
-            // Fan/traffic noise has very low ZCR (<0.05)
-            if (zcr > 0.5) {
-                result.noiseType = 'click';
-                return result; // Likely a button click or sharp sound
-            }
-            if (zcr < 0.05) {
-                result.noiseType = 'constant_noise';
-                return result; // Likely fan or constant background noise
-            }
-
-            // 3. Energy variance - speech has more variation than constant noise
-            // Calculate mean first
-            let mean = 0;
-            for (let i = 0; i < length; i++) {
-                mean += audioData[i];
-            }
-            mean = mean / length;
-
-            // Calculate variance
-            let variance = 0;
-            for (let i = 0; i < length; i++) {
-                variance += Math.pow(audioData[i] - mean, 2);
-            }
-            variance = variance / length;
-            const energyVariance = Math.sqrt(variance);
-
-            // Constant noise (fan, traffic) has low variance
-            // Increased RMS threshold to 0.05 to match stricter validation
-            if (energyVariance < 0.003 && rms < 0.05) {
-                result.noiseType = 'constant_noise';
-                return result; // Likely constant background noise
-            }
-
-            // 4. FFT-based Frequency Analysis - speech has energy in specific bands (300-3400 Hz)
-            const freqFeatures = this.calculateFrequencyFeatures(audioData, sampleRate);
-
-            // Only reject if frequency analysis is available and clearly indicates non-speech
-            // Be very lenient - only reject if we have STRONG evidence it's not speech
-            // If frequency analysis failed (returns defaults), don't reject based on it
-
-            // Check if frequency analysis actually worked (not default values)
-            const hasRealFrequencyData = freqFeatures.spectralCentroid > 0 &&
-                freqFeatures.spectralCentroid !== 1750; // 1750 is default
-
-            if (hasRealFrequencyData) {
-                // Only reject if very clearly not speech
-                if (freqFeatures.spectralCentroid < 100) {
-                    // Extremely low frequency - likely not speech
-                    result.noiseType = 'out_of_range';
-                    return result;
-                }
-
-                // Stricter: reject if speech ratio is low (increased from 0.1 to 0.15)
-                // This matches backend VAD's frequency filtering requirements
-                if (freqFeatures.speechRatio > 0 && freqFeatures.speechRatio < 0.15) {
-                    result.noiseType = 'low_speech_energy';
-                    return result; // Low energy in speech band (300-3400 Hz)
-                }
-
-                // Spectral rolloff check - only reject if extremely abnormal
-                if (freqFeatures.spectralRolloff > 0 && freqFeatures.spectralRolloff < 200) {
-                    result.noiseType = 'abnormal_rolloff';
-                    return result; // Extremely abnormal frequency distribution
-                }
-            }
-            // If frequency analysis failed, don't reject - let other features decide
-
-            // 5. Peak density analysis (time-domain fallback)
-            let peaks = 0;
-            let lastValue = audioData[0];
-            let increasing = false;
-            for (let i = 1; i < length; i++) {
-                if (audioData[i] > lastValue && !increasing) {
-                    increasing = true;
-                } else if (audioData[i] < lastValue && increasing) {
-                    peaks++;
-                    increasing = false;
-                }
-                lastValue = audioData[i];
-            }
-            const peakDensity = peaks / length;
-
-            // Speech has moderate peak density (0.1-0.3)
-            // Button clicks have very high peak density (>0.35) - made stricter
-            // Constant noise has very low peak density (<0.05)
-            if (peakDensity > 0.35) {
-                result.noiseType = 'click';
-                return result; // Likely a click or sharp sound
-            }
-            if (peakDensity < 0.05 && rms < 0.05) {
-                result.noiseType = 'constant_noise';
-                return result; // Likely constant noise
-            }
-
-            // 6. Improved confidence scoring with normalized features
-            let confidence = 0.0;
-
-            // Normalize features first for better combination
-            const normalizedRMS = Math.min(rms / 0.1, 1.0);
-            const normalizedZCR = Math.max(0, Math.min(1, (zcr - 0.1) / 0.4));
-            const normalizedVariance = Math.min(energyVariance / 0.02, 1.0);
-            const normalizedPeakDensity = Math.max(0, Math.min(1, (peakDensity - 0.1) / 0.2));
-
-            // Speech ratio normalization - be more lenient if frequency analysis failed
-            let normalizedSpeechRatio = 0.5; // Default neutral value
-            if (freqFeatures.speechRatio > 0) {
-                normalizedSpeechRatio = Math.max(0, Math.min(1, (freqFeatures.speechRatio - 0.2) / 0.5));
-            }
-
-            // Spectral centroid contribution (speech: 1000-2500 Hz) - be more lenient
-            let spectralScore = 0.5; // Default neutral value
-            if (freqFeatures.spectralCentroid > 0) {
-                if (freqFeatures.spectralCentroid >= 500 && freqFeatures.spectralCentroid <= 4000) {
-                    // Accept wider range, give partial score
-                    if (freqFeatures.spectralCentroid >= 1000 && freqFeatures.spectralCentroid <= 2500) {
-                        spectralScore = 1.0 - Math.abs(freqFeatures.spectralCentroid - 1750) / 750;
-                    } else {
-                        // Outside ideal range but still reasonable
-                        spectralScore = 0.3;
-                    }
-                    spectralScore = Math.max(0, Math.min(1, spectralScore));
-                } else {
-                    // Very far from speech range - but don't reject, just give low score
-                    spectralScore = 0.2;
-                }
-            }
-
-            // Weighted combination with better normalization
-            confidence = (
-                normalizedRMS * 0.25 +              // RMS: 25%
-                normalizedZCR * 0.20 +              // ZCR: 20%
-                normalizedVariance * 0.15 +        // Variance: 15%
-                normalizedPeakDensity * 0.10 +      // Peak density: 10%
-                normalizedSpeechRatio * 0.15 +      // Speech ratio: 15%
-                spectralScore * 0.15                // Spectral centroid: 15%
-            );
-
-            // 7. Temporal Continuity - require sustained voice detection (more lenient for short words)
-            const currentTime = Date.now();
-
-            // Add to voice history if confidence is reasonable (lowered threshold for better detection)
-            if (confidence >= 0.30) {
-                this.voiceHistory.push({
-                    time: currentTime,
-                    confidence: confidence
-                });
-            }
-
-            // Remove old history (older than 1.0 seconds - shorter window for faster detection)
-            this.voiceHistory = this.voiceHistory.filter(
-                entry => currentTime - entry.time < 1000
-            );
-
-            // More lenient: require at least 2 detections in last 1.0 seconds (reduced from 4)
-            // OR if confidence is very high (>0.70), require at least 1 detection
-            // This allows short words like "hello" to be detected
-            if (confidence < 0.70 && this.voiceHistory.length < 2) {
-                result.noiseType = 'too_brief';
-                result.confidence = confidence;
-                return result; // Too brief to be speech
-            }
-            if (confidence >= 0.70 && this.voiceHistory.length < 1) {
-                result.noiseType = 'too_brief';
-                result.confidence = confidence;
-                return result; // Even high confidence needs at least one detection
-            }
-
-            // Calculate average confidence over time
-            let avgConfidence = confidence;
-            if (this.voiceHistory.length > 0) {
-                avgConfidence = this.voiceHistory.reduce(
-                    (sum, entry) => sum + entry.confidence, 0
-                ) / this.voiceHistory.length;
-            }
-
-            // Use dynamic threshold based on background noise (more lenient for better detection)
-            // Lowered minimum to 0.45 to allow short words like "hello" to be detected
-            const dynamicThreshold = Math.max(0.45, 0.45 + (this.backgroundNoiseLevel * 10));
-
-            // Final decision: combine current confidence with temporal average
-            // If we have history, use weighted average; otherwise use current confidence
-            const finalConfidence = this.voiceHistory.length >= 2
-                ? (confidence * 0.6) + (avgConfidence * 0.4)
-                : confidence;
-
-            // Additional check: require minimum RMS even if confidence is high
-            // This prevents low-energy clicks from being accepted
-            // Lowered to 0.03 to allow short words like "hello" (but still reject clicks)
-            const minRMSForSpeech = 0.03; // Minimum RMS for actual speech (more lenient)
-
-            if (finalConfidence >= dynamicThreshold && rms >= minRMSForSpeech) {
-                result.isHumanSpeech = true;
-                result.confidence = Math.min(finalConfidence, 1.0);
-                // Debug logging for successful detection
-                if (Math.random() < 0.1) { // Log 10% of detections to avoid spam
-                    console.log('✅ Speech detected - RMS:', rms.toFixed(4), 'Confidence:', finalConfidence.toFixed(2), 'Threshold:', dynamicThreshold.toFixed(2), 'History:', this.voiceHistory.length);
-                }
-            } else {
-                result.noiseType = 'low_confidence';
-                result.confidence = finalConfidence;
-                // Debug logging for rejected detection
-                if (rms > 0.02 && Math.random() < 0.05) { // Log 5% of rejections with reasonable RMS
-                    console.log('❌ Speech rejected - RMS:', rms.toFixed(4), 'Confidence:', finalConfidence.toFixed(2), 'Threshold:', dynamicThreshold.toFixed(2), 'MinRMS:', minRMSForSpeech.toFixed(3), 'History:', this.voiceHistory.length, 'Reason:', finalConfidence < dynamicThreshold ? 'low_confidence' : 'low_rms');
-                }
-            }
-
-            return result;
-        }
-
-        // Convert Float32Array audio buffer to WAV format
-        float32ArrayToWav(audioBuffer, sampleRate) {
-            const length = audioBuffer.length;
-            const buffer = new ArrayBuffer(44 + length * 2);
-            const view = new DataView(buffer);
-            const samples = new Int16Array(buffer, 44);
-
-            // WAV header
-            const writeString = (offset, string) => {
-                for (let i = 0; i < string.length; i++) {
-                    view.setUint8(offset + i, string.charCodeAt(i));
-                }
-            };
-
-            writeString(0, 'RIFF');
-            view.setUint32(4, 36 + length * 2, true);
-            writeString(8, 'WAVE');
-            writeString(12, 'fmt ');
-            view.setUint32(16, 16, true);
-            view.setUint16(20, 1, true);
-            view.setUint16(22, 1, true);
-            view.setUint32(24, sampleRate, true);
-            view.setUint32(28, sampleRate * 2, true);
-            view.setUint16(32, 2, true);
-            view.setUint16(34, 16, true);
-            writeString(36, 'data');
-            view.setUint32(40, length * 2, true);
-
-            // Convert float samples to 16-bit PCM
-            for (let i = 0; i < length; i++) {
-                const s = Math.max(-1, Math.min(1, audioBuffer[i]));
-                samples[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-            }
-
-            return buffer;
-        }
-
-        async processAudioChunks() {
-            if (this.isProcessingAudio || this.audioBuffer.length === 0) {
-                return;
-            }
-
-            this.isProcessingAudio = true;
-            this.isWaitingForResponse = true; // Mark that we're waiting for response
-
-            // Hide listening message and show thinking message
-            this.hideListeningMessage();
-            this.showThinkingMessage();
-
-            console.log('🎤 Processing accumulated audio buffers...', this.audioBuffer.length, 'buffers');
-
-            // Clear silence timer since we're processing
-            if (this.silenceTimer) {
-                clearTimeout(this.silenceTimer);
-                this.silenceTimer = null;
-            }
-
-            try {
-                // Combine all audio buffers into one Float32Array
-                // Don't reject early - let validation check RMS and speech ratio instead
-                const totalLength = this.audioBuffer.reduce((sum, buf) => sum + buf.length, 0);
-                if (totalLength === 0) {
-                    console.warn('⚠️ No audio data to process');
-                    this.isProcessingAudio = false;
-                    return;
-                }
-
-                const combinedBuffer = new Float32Array(totalLength);
-                let offset = 0;
-                for (const buffer of this.audioBuffer) {
-                    combinedBuffer.set(buffer, offset);
-                    offset += buffer.length;
-                }
-
-                // Additional validation: Check if the collected audio actually contains human speech
-                const sampleRate = this.audioContext.sampleRate;
-                const duration = totalLength / sampleRate;
-
-                // Need at least 0.3 seconds of audio to be valid
-                if (duration < 0.3) {
-                    console.warn('⚠️ Audio too short:', duration.toFixed(2), 's (need at least 0.3s)');
-                    this.isProcessingAudio = false;
-                    this.isWaitingForResponse = false; // Reset waiting flag so recording can restart
-                    this.voiceDetected = false;
-                    this.audioBuffer = [];
-                    // Hide messages
-                    this.hideLoading();
-                    this.hideListeningMessage();
-                    // Restart recording immediately
-                    if (this.isRecording) {
-                        this.restartRecording();
-                    }
-                    return;
-                }
-
-                // Sample check: analyze a few chunks from the combined buffer
-                // to ensure it's not just noise
-                const chunkSize = Math.floor(sampleRate * 0.1); // 100ms chunks
-                let validSpeechChunks = 0;
-                let totalChunks = 0;
-                let chunksWithVoice = 0; // Track chunks with any voice energy
-
-                for (let i = 0; i < combinedBuffer.length - chunkSize; i += chunkSize) {
-                    const chunk = combinedBuffer.slice(i, i + chunkSize);
-                    const voiceCheck = this.detectHumanSpeech(chunk);
-                    totalChunks++;
-                    if (voiceCheck.isHumanSpeech) {
-                        validSpeechChunks++;
-                    }
-                    // Count chunks with confirmed human speech (not just RMS - must be actual speech)
-                    // Only count if it's confirmed human speech with good RMS
-                    if (voiceCheck.isHumanSpeech && voiceCheck.confidence >= 0.35 && voiceCheck.rms > 0.04) {
-                        chunksWithVoice++;
-                    }
-                }
-
-                // STRICT: Only accept confirmed human speech - reject random noise/voices
-                // At least 15% of chunks must contain confirmed human speech (or 10% if voice was detected)
-                const speechRatio = validSpeechChunks / totalChunks;
-                const voiceEnergyRatio = chunksWithVoice / totalChunks;
-
-                // Process if:
-                // 1. Voice was detected during recording (this.voiceDetected = true), AND
-                // 2. Speech ratio >= 10% (more lenient for short utterances) OR speech ratio >= 15% (for longer speech)
-                // More lenient: allow processing if RMS is reasonable even if voiceDetected is false
-                // But still require some speech ratio to avoid pure noise
-                const minSpeechRatio = this.voiceDetected ? 0.10 : 0.15; // More lenient if voice was detected
-
-                // Calculate average RMS of the entire audio
-                const avgRMS = this.calculateRMS(combinedBuffer);
-
-                // If speech ratio is 0.00, voiceDetected flag is likely stale - reset it
-                if (speechRatio === 0.00 && this.voiceDetected) {
-                    console.log('⚠️ Speech ratio is 0.00 but voiceDetected is true - resetting voiceDetected flag');
-                    this.voiceDetected = false;
-                }
-
-                // MUCH MORE LENIENT: Process if:
-                // 1. Voice was detected, OR
-                // 2. High RMS (>= 0.045) - indicates significant sound/voice, OR
-                // 3. Moderate RMS (>= 0.02) with some speech (>= 3%)
-                const hasHighRMS = avgRMS >= 0.045; // Lowered threshold slightly (was 0.05) to catch 0.0470
-                const hasModerateRMS = avgRMS >= 0.02; // Moderate RMS
-                const hasSomeSpeech = speechRatio >= 0.03; // At least 3% speech (very lenient)
-
-                // If RMS is high, process regardless of voiceDetected or speech ratio
-                if (hasHighRMS) {
-                    console.log('✅ Processing audio with high RMS:', avgRMS.toFixed(4), '(high RMS indicates voice)');
-                    // Set voiceDetected retroactively for high RMS
-                    this.voiceDetected = true;
-                } else if (!this.voiceDetected && !(hasModerateRMS && hasSomeSpeech)) {
-                    console.warn('⚠️ Audio rejected - no voice detected and RMS/speech too low. Speech ratio:', speechRatio.toFixed(2), 'Voice energy ratio:', voiceEnergyRatio.toFixed(2), 'Avg RMS:', avgRMS.toFixed(4));
-                    this.isProcessingAudio = false;
-                    this.isWaitingForResponse = false;
-                    this.voiceDetected = false;
-                    this.audioBuffer = [];
-                    this.hideLoading();
-                    this.hideListeningMessage();
-                    // Don't restart immediately - let silence timer handle it to avoid loops
-                    if (this.isRecording && this.silenceTimer) {
-                        // Timer is already running, just clear buffer and let it continue
-                    } else if (this.isRecording) {
-                        // Start a new timer after a short delay
-                        setTimeout(() => {
-                            if (this.isRecording && !this.isProcessingAudio) {
-                                this.startSilenceTimer();
-                            }
-                        }, 500);
-                    }
-                    return;
-                }
-
-                // If voiceDetected is false but we have reasonable RMS and some speech, use lower threshold
-                // Or if RMS is high, be very lenient with speech ratio
-                // Also: if RMS is high (>= 0.045), don't require speech ratio at all
-                const effectiveMinRatio = hasHighRMS ? 0.00 : (this.voiceDetected || (hasModerateRMS && hasSomeSpeech)) ? 0.10 : 0.15;
-
-                if (speechRatio < effectiveMinRatio && !hasHighRMS) {
-                    console.warn('⚠️ Audio contains mostly noise, not human speech. Speech ratio:', speechRatio.toFixed(2), 'Voice energy ratio:', voiceEnergyRatio.toFixed(2), 'Voice detected:', this.voiceDetected, 'Avg RMS:', avgRMS.toFixed(4), `(need at least ${(effectiveMinRatio * 100).toFixed(0)}% confirmed human speech)`);
-                    this.isProcessingAudio = false;
-                    this.isWaitingForResponse = false;
-                    this.voiceDetected = false;
-                    this.audioBuffer = [];
-                    this.hideLoading();
-                    this.hideListeningMessage();
-                    // Don't restart immediately - let silence timer handle it to avoid loops
-                    if (this.isRecording && this.silenceTimer) {
-                        // Timer is already running, just clear buffer and let it continue
-                    } else if (this.isRecording) {
-                        // Start a new timer after a short delay
-                        setTimeout(() => {
-                            if (this.isRecording && !this.isProcessingAudio) {
-                                this.startSilenceTimer();
-                            }
-                        }, 500);
-                    }
-                    return;
-                }
-
-                // Final RMS check - only reject if RMS is very low (likely silence)
-                const minRMS = 0.01; // Very lenient - only reject near-silence
-
-                if (avgRMS < minRMS) {
-                    console.warn('⚠️ Audio RMS too low (near silence):', avgRMS.toFixed(4), `(need at least ${minRMS.toFixed(3)})`);
-                    this.isProcessingAudio = false;
-                    this.isWaitingForResponse = false;
-                    this.voiceDetected = false;
-                    this.audioBuffer = [];
-                    this.hideLoading();
-                    this.hideListeningMessage();
-                    // Don't restart immediately - let silence timer handle it to avoid loops
-                    if (this.isRecording && this.silenceTimer) {
-                        // Timer is already running, just clear buffer and let it continue
-                    } else if (this.isRecording) {
-                        // Start a new timer after a short delay
-                        setTimeout(() => {
-                            if (this.isRecording && !this.isProcessingAudio) {
-                                this.startSilenceTimer();
-                            }
-                        }, 500);
-                    }
-                    return;
-                }
-
-                console.log('✅ Speech validation passed - Speech ratio:', speechRatio.toFixed(2), 'Voice energy ratio:', voiceEnergyRatio.toFixed(2), 'Avg RMS:', avgRMS.toFixed(4));
-
-                console.log('✅ Audio validation passed - Speech ratio:', speechRatio.toFixed(2), 'Duration:', duration.toFixed(2), 's');
-
-                // Convert to WAV
-                const wavBuffer = this.float32ArrayToWav(combinedBuffer, sampleRate);
-                const audioBlob = new Blob([wavBuffer], { type: 'audio/wav' });
-
-                console.log('📤 Created WAV blob, size:', audioBlob.size, 'bytes, duration:', duration.toFixed(2), 's');
-
-                // Validate blob size - need at least 5KB of audio
-                if (audioBlob.size < 5000) {
-                    console.warn('⚠️ Audio blob too small:', audioBlob.size, 'bytes (need at least 5KB)');
-                    this.isProcessingAudio = false;
-                    this.isWaitingForResponse = false; // Reset waiting flag so recording can restart
-                    this.voiceDetected = false;
-                    this.audioBuffer = [];
-                    // Hide messages
-                    this.hideLoading();
-                    this.hideListeningMessage();
-                    // Restart recording immediately
-                    if (this.isRecording) {
-                        this.restartRecording();
-                    }
-                    return;
-                }
-
-                console.log('✅ WAV blob ready to send');
-
-                // Send via WebSocket if available, otherwise HTTP fallback
-                if (this.websocket && this.websocket.readyState === WebSocket.OPEN) {
-                    console.log('📡 Sending audio via WebSocket, size:', audioBlob.size, 'bytes');
-                    this.websocket.send(audioBlob);
-                } else {
-                    // HTTP fallback
-                    await this.sendAudioViaHTTP(audioBlob);
-                }
-
-                // Clear buffer after sending - we'll collect new ones if user interrupts
-                this.audioBuffer = [];
-
-            } catch (error) {
-                console.error('Error processing audio:', error);
-                this.isProcessingAudio = false;
-                this.isWaitingForResponse = false; // Reset waiting flag so recording can restart
-                // Hide messages
-                this.hideLoading();
-                this.hideListeningMessage();
-                // Restart recording on error
-                if (this.isRecording) {
-                    this.restartRecording();
-                }
-            }
-        }
-
-        async sendAudioViaHTTP(audioBlob) {
-            try {
-                const formData = new FormData();
-                formData.append('audio', audioBlob, 'audio.wav');
-                formData.append('session_id', this.sessionId);
-
-                const response = await fetch(`${this.apiUrl}/api/voice`, {
-                    method: 'POST',
-                    body: formData
-                });
-
-                if (!response.ok) {
-                    throw new Error(`HTTP error! status: ${response.status}`);
-                }
-
-                const data = await response.json();
-                this.handleVoiceResponse(data);
-
-            } catch (error) {
-                console.error('Error sending audio via HTTP:', error);
-                this.isProcessingAudio = false;
-                this.isWaitingForResponse = false;
-                // Hide messages
-                this.hideLoading();
-                this.hideListeningMessage();
-                // Restart recording on error
-                if (this.isRecording) {
-                    this.restartRecording();
-                }
-            }
-        }
-
-        cancelProcessing() {
-            console.log('🛑 Cancelling ongoing audio processing due to user interruption');
-
-            // Stop current TTS audio playback immediately
-            if (this.currentAudio) {
-                this.currentAudio.pause();
-                this.currentAudio.currentTime = 0; // Reset to beginning
-                this.currentAudio = null;
-            }
-
-            // Mark TTS as not playing so we can start collecting audio
-            this.isPlayingTTS = false;
-
-            // Cancel any pending processing
-            this.isProcessingAudio = false;
-            this.isWaitingForResponse = false;
-            this.isPlayingTTS = false; // TTS is no longer playing
-
-            // Don't clear voiceDetected if we just interrupted - we want to keep collecting
-            // Only clear if we're not in the middle of an interruption
-            if (!this.voiceDetected) {
-                this.audioBuffer = [];
-            }
-            // voiceDetected stays true if we interrupted, so we continue collecting
-
-            // Restart silence timer if still recording
-            if (this.isRecording && this.audioContext && this.audioContext.state === 'running') {
-                // Small delay to ensure audio processing resumes
-                setTimeout(() => {
-                    this.startSilenceTimer();
-                    console.log('🔄 Recording restarted after interruption - ready for user input');
-                }, 100);
-            }
-        }
-
-        async connectWebSocket() {
-            if (this.websocket && this.websocket.readyState === WebSocket.OPEN) {
-                return;
-            }
-
-            return new Promise((resolve, reject) => {
-                const wsUrl = this.apiUrl.replace('http://', 'ws://').replace('https://', 'wss://') + '/ws/voice';
-                console.log('🔌 Connecting to WebSocket:', wsUrl);
-                console.log('   API URL:', this.apiUrl);
-
-                this.websocket = new WebSocket(wsUrl);
-
-                const timeout = setTimeout(() => {
-                    if (this.websocket.readyState !== WebSocket.OPEN) {
-                        this.websocket.close();
-                        console.log('❌ WebSocket connection timeout after 10 seconds');
-                        reject(new Error('WebSocket connection timeout'));
-                    }
-                }, 10000);
-
-                this.websocket.onopen = () => {
-                    console.log('✅ WebSocket connected');
-                };
-
-                this.websocket.onmessage = async (event) => {
-                    if (event.data instanceof Blob) {
-                        // Binary audio data (TTS response)
-                        const audioUrl = URL.createObjectURL(event.data);
-                        // playAudio() will set isPlayingTTS flag to prevent listening to own voice
-                        await this.playAudio(audioUrl);
-                    } else {
-                        // JSON message
-                        try {
-                            const data = JSON.parse(event.data);
-
-                            if (data.type === 'connected') {
-                                clearTimeout(timeout);
-                                resolve();
-                            } else if (data.type === 'ready') {
-                                // Send init message
-                                this.websocket.send(JSON.stringify({
-                                    type: 'init',
-                                    session_id: this.sessionId
-                                }));
-                            } else if (data.type === 'answer') {
-                                this.handleVoiceResponse(data);
-                            } else if (data.type === 'error') {
-                                console.error('WebSocket error:', data.message);
-                                this.isProcessingAudio = false;
-                                this.isWaitingForResponse = false;
-                                // Hide messages
-                                this.hideLoading();
-                                this.hideListeningMessage();
-                                // Restart recording on error
-                                if (this.isRecording) {
-                                    this.restartRecording();
-                                }
-                            } else if (data.type === 'status') {
-                                console.log('Status:', data.message);
-                            }
-                        } catch (e) {
-                            console.error('Error parsing WebSocket message:', e);
-                        }
-                    }
-                };
-
-                this.websocket.onerror = (error) => {
-                    console.error('❌ WebSocket error:', error);
-                    console.error('   Error details:', wsUrl);
-                    clearTimeout(timeout);
-                    reject(error);
-                };
-
-                this.websocket.onclose = () => {
-                    console.log('🔌 WebSocket closed');
-                    this.websocket = null;
-                };
-            });
-        }
-
-        handleVoiceResponse(data) {
-            this.isProcessingAudio = false;
-            this.isWaitingForResponse = false; // Response received, no longer waiting
-
-            // Hide thinking message
-            this.hideLoading();
-            this.hideListeningMessage();
-
-            // Clear audio buffer after successful processing
-            this.audioBuffer = [];
-
-            // Display user's question if provided
-            if (data.question) {
-                this.addMessage('user', data.question);
-            }
-
-            // Display assistant's response
-            if (data.text) {
-                this.addMessage('assistant', data.text);
-            }
-
-            if (data.audio) {
-                // Decode base64 audio (now using wav format from Groq)
-                const audioBytes = Uint8Array.from(atob(data.audio), c => c.charCodeAt(0));
-                const audioBlob = new Blob([audioBytes], { type: 'audio/wav' });
-                const audioUrl = URL.createObjectURL(audioBlob);
-
-                // Play audio and then restart recording
-                // Note: playAudio() sets isPlayingTTS flag to prevent listening to own voice
-                this.playAudio(audioUrl).then(() => {
-                    // After audio finishes, restart recording if still in recording mode
-                    if (this.isRecording && !this.isWaitingForResponse && !this.isPlayingTTS) {
-                        console.log('✅ TTS finished, restarting recording for next question');
-                        this.restartRecording();
-                    }
-                }).catch(() => {
-                    // Even if audio fails, restart recording
-                    if (this.isRecording && !this.isWaitingForResponse) {
-                        console.log('✅ Response finished (with error), restarting recording');
-                        this.restartRecording();
-                    }
-                });
-            } else {
-                // If no audio, restart recording immediately
-                if (this.isRecording && !this.isWaitingForResponse && !this.isPlayingTTS) {
-                    console.log('✅ Response received (no audio), restarting recording');
-                    this.restartRecording();
-                }
-            }
-        }
-
-        async playAudio(audioUrl) {
-            return new Promise((resolve, reject) => {
-                // Mark that TTS is playing - microphone stays connected but won't collect audio
-                this.isPlayingTTS = true;
-                console.log('🔊 Starting TTS playback - microphone stays connected for interruption detection');
-
-                // Clear any audio buffer that might have been collected
-                // We don't disconnect - microphone stays connected to detect user interruptions
-                this.audioBuffer = [];
-                this.voiceDetected = false;
-
-                const audio = new Audio(audioUrl);
-                this.currentAudio = audio;
-
-                // Handle user interruption during playback
-                audio.addEventListener('pause', () => {
-                    if (this.isPlayingTTS && this.currentAudio && this.currentAudio.paused) {
-                        console.log('🛑 TTS playback paused by user interruption');
-                        this.isPlayingTTS = false;
-                    }
-                });
-
-                audio.onended = () => {
-                    URL.revokeObjectURL(audioUrl);
-                    this.currentAudio = null;
-                    this.isPlayingTTS = false; // TTS finished playing
-                    console.log('✅ TTS playback finished - microphone ready for next question');
-                    resolve();
-                };
-
-                audio.onerror = (error) => {
-                    console.error('Error playing audio:', error);
-                    URL.revokeObjectURL(audioUrl);
-                    this.currentAudio = null;
-                    this.isPlayingTTS = false; // TTS error, mark as not playing
-                    reject(error);
-                };
-
-                audio.play().catch(error => {
-                    console.error('Error starting audio playback:', error);
-                    this.isPlayingTTS = false; // Failed to play, mark as not playing
-                    reject(error);
-                });
-            });
-        }
     }
 
     // Auto-initialize when DOM is ready
     function initWidget() {
+        // Get configuration from script tag or data attributes
+        const script = document.currentScript ||
+            document.querySelector('script[src*="chatbot-widget.js"]');
+
+        // Log version for debugging - shows what to use in script tag
+        console.log('Chatbot widget version:', WIDGET_VERSION);
+        console.log('Use in script tag: <script src="chatbot-widget.js?v=' + WIDGET_VERSION + '"></script>');
+        console.log('To use this version in your script tag, add: ?v=' + WIDGET_VERSION);
+
+        const config = {
+            apiUrl: script?.dataset?.apiUrl || null,
+            voiceAgentUrl: script?.dataset?.voiceAgentUrl || null,
+            theme: script?.dataset?.theme || 'light',
+            position: script?.dataset?.position || 'bottom-right',
+            primaryColor: script?.dataset?.primaryColor || '#007bff',
+        };
+
+        // Initialize widget
+        window.chatbotWidget = new ChatbotWidget(config);
+    }
+
+    // Initialize when DOM is ready - wrap in try-catch to prevent plugin errors from breaking widget
+    (function () {
         try {
-            console.log('🚀 Starting chatbot widget initialization...');
-            console.log('Document ready state:', document.readyState);
-            console.log('Document body exists:', !!document.body);
-
-            // Get configuration from script tag or data attributes
-            const script = document.currentScript ||
-                document.querySelector('script[src*="chatbot-widget.js"]');
-
-            console.log('Script element found:', !!script);
-            if (script) {
-                console.log('Script dataset:', script.dataset);
-                console.log('Script src:', script.src);
-            }
-
-            const config = {
-                apiUrl: script?.dataset?.apiUrl || null,
-                theme: script?.dataset?.theme || 'light',
-                position: script?.dataset?.position || 'bottom-right',
-                primaryColor: script?.dataset?.primaryColor || '#007bff',
-            };
-
-            // Initialize widget
-            console.log('Initializing chatbot widget with config:', config);
-            window.chatbotWidget = new ChatbotWidget(config);
-            console.log('Chatbot widget initialized successfully', window.chatbotWidget);
-
-            // Verify widget is in DOM
-            setTimeout(() => {
-                const widgetElement = document.getElementById('chatbot-widget');
-                if (widgetElement) {
-                    console.log('✅ Widget element found in DOM:', widgetElement);
-                    const styles = window.getComputedStyle(widgetElement);
-                    console.log('Widget position:', styles.position);
-                    console.log('Widget display:', styles.display);
-                    console.log('Widget visibility:', styles.visibility);
-                    console.log('Widget z-index:', styles.zIndex);
-                    console.log('Widget bottom:', styles.bottom);
-                    console.log('Widget right:', styles.right);
-                    console.log('Widget classes:', widgetElement.className);
-
-                    const toggleButton = document.getElementById('chatbot-toggle');
-                    if (toggleButton) {
-                        const toggleStyles = window.getComputedStyle(toggleButton);
-                        console.log('✅ Toggle button found');
-                        console.log('Toggle display:', toggleStyles.display);
-                        console.log('Toggle visibility:', toggleStyles.visibility);
-                        console.log('Toggle width:', toggleStyles.width);
-                        console.log('Toggle height:', toggleStyles.height);
-                    } else {
-                        console.error('❌ Toggle button NOT found!');
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', () => {
+                    try {
+                        initWidget();
+                    } catch (error) {
+                        console.warn('Chatbot widget initialization error (non-critical):', error);
+                        // Try to initialize anyway after a short delay
+                        setTimeout(() => {
+                            try {
+                                initWidget();
+                            } catch (e) {
+                                console.error('Chatbot widget failed to initialize:', e);
+                            }
+                        }, 500);
                     }
-                } else {
-                    console.error('❌ Widget element NOT found in DOM!');
+                });
+            } else {
+                try {
+                    initWidget();
+                } catch (error) {
+                    console.warn('Chatbot widget initialization error (non-critical):', error);
+                    // Try again after a short delay
+                    setTimeout(() => {
+                        try {
+                            initWidget();
+                        } catch (e) {
+                            console.error('Chatbot widget failed to initialize:', e);
+                        }
+                    }, 500);
                 }
-            }, 100);
+            }
         } catch (error) {
-            console.error('❌ Error initializing chatbot widget:', error);
-            console.error('Error stack:', error.stack);
+            console.error('Chatbot widget setup error:', error);
         }
-    }
-
-    // Initialize when DOM is ready
-    if (document.readyState === 'loading') {
-        console.log('Document is loading, waiting for DOMContentLoaded...');
-        document.addEventListener('DOMContentLoaded', initWidget);
-    } else {
-        console.log('Document already ready, initializing immediately...');
-        initWidget();
-    }
+    })();
 
 })();

@@ -1,23 +1,13 @@
 """
-Speech processing module for STT, TTS, and VAD.
+Voice Agent Service Package
 """
 
-from .stt import GroqSTT, STT_MODELS, DEFAULT_STT_MODEL
-from .tts import GroqTTS, TTS_MODELS, DEFAULT_TTS_MODEL, VOICE_OPTIONS, DEFAULT_VOICE
+from .stt import GroqSTT
+from .tts import GroqTTS
 from .vad import VoiceActivityDetector
 
-__all__ = [
-    # STT
-    "GroqSTT",
-    "STT_MODELS",
-    "DEFAULT_STT_MODEL",
-    # TTS
-    "GroqTTS",
-    "TTS_MODELS",
-    "DEFAULT_TTS_MODEL",
-    "VOICE_OPTIONS",
-    "DEFAULT_VOICE",
-    # VAD
-    "VoiceActivityDetector",
-]
+__all__ = ["GroqSTT", "GroqTTS", "VoiceActivityDetector"]
+
+
+
 

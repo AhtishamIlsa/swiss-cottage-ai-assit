@@ -144,7 +144,7 @@ class VoiceActivityDetector:
             return audio
         
         rms = np.sqrt(np.mean(audio ** 2))
-        if rms < 0.01:  # skip near silence
+        if rms < 0.02:  # skip near silence
             return audio
         
         try:
@@ -301,3 +301,7 @@ if __name__ == "__main__":
     audio, sr = sf.read("sample_audio.wav")
     has_voice, confidence, primary_speaker = vad.detect_voice(audio, sr)
     print(f"Voice: {has_voice}, confidence: {confidence:.2f}, primary speaker: {primary_speaker}")
+
+
+
+
