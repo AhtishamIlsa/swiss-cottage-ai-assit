@@ -10,10 +10,18 @@
         constructor(config = {}) {
             // Configuration
             this.apiUrl = config.apiUrl || this.getApiUrlFromScript() || 'http://localhost:8000';
+            this.productBackendUrl = (config.productBackendUrl || '').replace(/\/$/, '');
+            this.requireAuth = config.requireAuth !== false;
             this.sessionId = this.getOrCreateSessionId();
             this.theme = config.theme || 'light';
             this.position = config.position || 'bottom-right';
             this.primaryColor = config.primaryColor || '#007bff';
+
+            // Auth state (for product backend: persistence + agent takeover)
+            this.user = null;
+            this.token = config.authToken || this.getStoredToken();
+            this.chatId = null;
+            this.agentStreamAbortController = null;
 
             // State
             this.isOpen = false;
@@ -61,6 +69,27 @@
             // Initialize
             this.initUI();
             this.bindEvents();
+            if (this.token && this.productBackendUrl && !this.user) {
+                this.fetchCurrentUser();
+            }
+        }
+
+        async fetchCurrentUser() {
+            if (!this.token || !this.productBackendUrl) return;
+            try {
+                const res = await fetch(`${this.productBackendUrl}/users/me`, {
+                    headers: { 'Authorization': 'Bearer ' + this.token },
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    this.user = { first_name: data.first_name, last_name: data.last_name, email: data.email };
+                    this.updateHeaderUser();
+                } else {
+                    this.clearAuth();
+                }
+            } catch (e) {
+                this.clearAuth();
+            }
         }
 
         getApiUrlFromScript() {
@@ -92,6 +121,378 @@
             });
 
             return sessionId;
+        }
+
+        getAuthStorageKey() {
+            const base = this.productBackendUrl || 'swiss-chatbot';
+            return 'chatbot_auth_' + btoa(base).replace(/[^a-zA-Z0-9]/g, '').slice(0, 32);
+        }
+
+        getStoredToken() {
+            try {
+                return localStorage.getItem(this.getAuthStorageKey());
+            } catch (e) {
+                return null;
+            }
+        }
+
+        setAuth(user, token) {
+            this.user = user;
+            this.token = token;
+            try {
+                localStorage.setItem(this.getAuthStorageKey(), token);
+            } catch (e) {}
+        }
+
+        clearAuth() {
+            this.user = null;
+            this.token = null;
+            this.chatId = null;
+            try {
+                localStorage.removeItem(this.getAuthStorageKey());
+            } catch (e) {}
+            this.unsubscribeFromAgentStream();
+        }
+
+        isLoggedIn() {
+            return !!(this.token && this.productBackendUrl);
+        }
+
+        showAuthScreen() {
+            const authScreen = document.getElementById('chatbot-auth-screen');
+            const messages = document.getElementById('chatbot-messages');
+            const inputContainer = document.querySelector('.chatbot-input-container');
+            if (authScreen) authScreen.style.display = 'flex';
+            if (messages) messages.style.display = 'none';
+            if (inputContainer) inputContainer.style.display = 'none';
+            this.renderLoginForm();
+        }
+
+        hideAuthScreen() {
+            const authScreen = document.getElementById('chatbot-auth-screen');
+            const messages = document.getElementById('chatbot-messages');
+            const inputContainer = document.querySelector('.chatbot-input-container');
+            if (authScreen) authScreen.style.display = 'none';
+            if (messages) messages.style.display = 'block';
+            if (inputContainer) inputContainer.style.display = 'block';
+        }
+
+        renderLoginForm() {
+            const container = document.getElementById('chatbot-auth-form-container');
+            if (!container) return;
+            container.innerHTML = `
+                <h3 class="chatbot-auth-form-title">Welcome back</h3>
+                <form id="chatbot-login-form" class="chatbot-auth-form">
+                    <input type="email" name="email" placeholder="Email address" required class="chatbot-auth-input" />
+                    <input type="password" name="password" placeholder="Password" required class="chatbot-auth-input" />
+                    <button type="submit" class="chatbot-auth-submit">Continue</button>
+                    <p id="chatbot-auth-error" class="chatbot-auth-error" style="display:none;"></p>
+                </form>
+                <p class="chatbot-auth-switch">Don't have an account? <a href="#" id="chatbot-show-signup">Sign up</a></p>
+                <p class="chatbot-auth-switch"><a href="#" id="chatbot-skip-auth">Continue as guest</a></p>
+            `;
+            document.getElementById('chatbot-login-form').addEventListener('submit', (e) => { e.preventDefault(); this.handleLogin(e); });
+            document.getElementById('chatbot-show-signup').addEventListener('click', (e) => { e.preventDefault(); this.renderSignupForm(); });
+            const skipBtn = document.getElementById('chatbot-skip-auth');
+            if (skipBtn) skipBtn.addEventListener('click', (e) => { e.preventDefault(); this.hideAuthScreen(); });
+        }
+
+        renderSignupForm() {
+            const container = document.getElementById('chatbot-auth-form-container');
+            if (!container) return;
+            container.innerHTML = `
+                <h3 class="chatbot-auth-form-title">Create your account</h3>
+                <form id="chatbot-signup-form" class="chatbot-auth-form">
+                    <input type="text" name="first_name" placeholder="First Name" required class="chatbot-auth-input" />
+                    <input type="text" name="last_name" placeholder="Last Name" required class="chatbot-auth-input" />
+                    <input type="email" name="email" placeholder="Email address" required class="chatbot-auth-input" />
+                    <input type="password" name="password" placeholder="Password" required class="chatbot-auth-input" title="8+ chars, 1 number, 1 special char" />
+                    <button type="submit" class="chatbot-auth-submit">Continue</button>
+                    <p id="chatbot-auth-error" class="chatbot-auth-error" style="display:none;"></p>
+                </form>
+                <p class="chatbot-auth-switch">Already have an account? <a href="#" id="chatbot-show-login">Log In</a></p>
+                <p class="chatbot-auth-switch"><a href="#" id="chatbot-skip-auth">Continue as guest</a></p>
+            `;
+            document.getElementById('chatbot-signup-form').addEventListener('submit', (e) => { e.preventDefault(); this.handleSignup(e); });
+            document.getElementById('chatbot-show-login').addEventListener('click', (e) => { e.preventDefault(); this.renderLoginForm(); });
+            const skipBtn = document.getElementById('chatbot-skip-auth');
+            if (skipBtn) skipBtn.addEventListener('click', (e) => { e.preventDefault(); this.hideAuthScreen(); });
+        }
+
+        showAuthError(msg) {
+            const el = document.getElementById('chatbot-auth-error');
+            if (el) {
+                el.textContent = msg;
+                el.style.display = 'block';
+            }
+        }
+
+        hideAuthError() {
+            const el = document.getElementById('chatbot-auth-error');
+            if (el) el.style.display = 'none';
+        }
+
+        async handleLogin(e) {
+            this.hideAuthError();
+            const form = e.target;
+            const email = form.email.value.trim();
+            const password = form.password.value;
+            if (!email || !password) return;
+            const btn = form.querySelector('button[type="submit"]');
+            const origText = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = 'Signing in...';
+            try {
+                const res = await fetch(`${this.productBackendUrl}/auth/login`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email, password }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    throw new Error(data.detail || data.message || 'Invalid credentials');
+                }
+                this.setAuth({ first_name: data.first_name, last_name: data.last_name, email: data.email }, data.access_token);
+                this.hideAuthScreen();
+                this.updateHeaderUser();
+            } catch (err) {
+                this.showAuthError(err.message || 'Login failed');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = origText;
+            }
+        }
+
+        async handleSignup(e) {
+            this.hideAuthError();
+            const form = e.target;
+            const first_name = form.first_name.value.trim();
+            const last_name = form.last_name.value.trim();
+            const email = form.email.value.trim();
+            const password = form.password.value;
+            if (!first_name || !last_name || !email || !password) return;
+            const btn = form.querySelector('button[type="submit"]');
+            const origText = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = 'Creating account...';
+            try {
+                const res = await fetch(`${this.productBackendUrl}/auth/register`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ first_name, last_name, email, password, phone: '' }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    const d = Array.isArray(data.detail) ? data.detail[0] : data.detail;
+                    throw new Error(d?.msg || d || data.message || 'Registration failed');
+                }
+                this.setAuth({ first_name: data.first_name, last_name: data.last_name, email: data.email }, data.access_token);
+                this.hideAuthScreen();
+                this.updateHeaderUser();
+            } catch (err) {
+                this.showAuthError(err.message || 'Registration failed');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = origText;
+            }
+        }
+
+        updateHeaderUser() {
+            const headerTitle = document.querySelector('.chatbot-header-title');
+            const headerUser = document.getElementById('chatbot-header-user');
+            const menuDropdown = document.getElementById('chatbot-menu-dropdown');
+            const signinBtn = document.getElementById('chatbot-signin');
+            const sidebar = document.getElementById('chatbot-sidebar');
+            if (headerTitle) {
+                headerTitle.textContent = 'Swiss AI Assistant';
+            }
+            if (headerUser) {
+                if (this.user) {
+                    headerUser.textContent = this.user.first_name + ' ' + this.user.last_name;
+                    headerUser.style.display = 'flex';
+                } else {
+                    headerUser.style.display = 'none';
+                }
+            }
+            if (sidebar) {
+                const showSidebar = this.isLoggedIn() && this.productBackendUrl;
+                sidebar.style.display = showSidebar ? 'flex' : 'none';
+                const win = document.getElementById('chatbot-window');
+                if (win) win.classList.toggle('chatbot-with-sidebar', showSidebar);
+                if (showSidebar) {
+                    this.fetchChats().then((chats) => this.renderChatList(chats));
+                }
+            }
+            if (signinBtn) {
+                signinBtn.style.display = (this.productBackendUrl && !this.isLoggedIn()) ? 'flex' : 'none';
+            }
+            if (menuDropdown) {
+                const logoutBtn = menuDropdown.querySelector('#chatbot-logout');
+                if (this.isLoggedIn() && !logoutBtn) {
+                    const li = document.createElement('button');
+                    li.id = 'chatbot-logout';
+                    li.className = 'chatbot-menu-item';
+                    li.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg><span>Log out</span>';
+                    li.addEventListener('click', () => this.handleLogout());
+                    menuDropdown.appendChild(li);
+                } else if (!this.isLoggedIn() && logoutBtn) {
+                    logoutBtn.remove();
+                }
+            }
+        }
+
+        handleLogout() {
+            this.clearAuth();
+            this.updateHeaderUser();
+            const headerTitle = document.querySelector('.chatbot-header-title');
+            if (headerTitle) headerTitle.textContent = 'Swiss AI Assistant';
+            if (this.requireAuth && this.productBackendUrl) {
+                this.showAuthScreen();
+                this.messages = [];
+                const messagesContainer = document.getElementById('chatbot-messages');
+                if (messagesContainer) {
+                    const els = messagesContainer.querySelectorAll('.chatbot-message, .chatbot-loading');
+                    els.forEach(el => el.remove());
+                }
+                this.showWelcomeScreen();
+            }
+        }
+
+        unsubscribeFromAgentStream() {
+            if (this.agentStreamAbortController) {
+                this.agentStreamAbortController.abort();
+                this.agentStreamAbortController = null;
+            }
+        }
+
+        subscribeToAgentStream(chatId) {
+            this.unsubscribeFromAgentStream();
+            if (!this.isLoggedIn() || !chatId) return;
+            this.agentStreamAbortController = new AbortController();
+            const url = `${this.productBackendUrl}/chats/${chatId}/messages/stream`;
+            fetch(url, {
+                headers: { 'Authorization': 'Bearer ' + this.token },
+                signal: this.agentStreamAbortController.signal,
+            }).then(async (res) => {
+                if (!res.ok || !res.body) return;
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop() || '';
+                    for (const line of lines) {
+                        if (!line.startsWith('data: ')) continue;
+                        try {
+                            const data = JSON.parse(line.slice(6));
+                            if (data.type === 'new_message' && data.message) {
+                                const m = data.message;
+                                if (m.sender_type === 'agent' && m.message_text) {
+                                    this.addMessage('agent', m.message_text);
+                                }
+                            }
+                        } catch (e) {}
+                    }
+                }
+            }).catch(() => {});
+        }
+
+        formatRelativeTime(dateStr) {
+            if (!dateStr) return '';
+            const d = new Date(dateStr);
+            const now = new Date();
+            const diffMs = now - d;
+            const diffMins = Math.floor(diffMs / 60000);
+            const diffHours = Math.floor(diffMs / 3600000);
+            const diffDays = Math.floor(diffMs / 86400000);
+            if (diffMins < 1) return 'Just now';
+            if (diffMins < 60) return `${diffMins} min ago`;
+            if (diffHours < 24) return `${diffHours} hour${diffHours > 1 ? 's' : ''} ago`;
+            if (diffDays < 7) return `${diffDays} day${diffDays > 1 ? 's' : ''} ago`;
+            return d.toLocaleDateString();
+        }
+
+        async fetchChats() {
+            if (!this.isLoggedIn() || !this.productBackendUrl) return [];
+            try {
+                const res = await fetch(`${this.productBackendUrl}/chats?limit=20`, {
+                    headers: { 'Authorization': 'Bearer ' + this.token },
+                });
+                if (res.ok) {
+                    return await res.json();
+                }
+            } catch (e) {}
+            return [];
+        }
+
+        async fetchMessages(chatId) {
+            if (!this.isLoggedIn() || !this.productBackendUrl) return [];
+            try {
+                const res = await fetch(`${this.productBackendUrl}/chats/${chatId}/messages`, {
+                    headers: { 'Authorization': 'Bearer ' + this.token },
+                });
+                if (res.ok) {
+                    return await res.json();
+                }
+            } catch (e) {}
+            return [];
+        }
+
+        escapeHtml(s) {
+            const div = document.createElement('div');
+            div.textContent = s;
+            return div.innerHTML;
+        }
+
+        renderChatList(chats) {
+            const list = document.getElementById('chatbot-recent-list');
+            if (!list) return;
+            list.innerHTML = chats.map((c) => {
+                const raw = (c.chat_title || `Chat #${c.id}`).trim() || `Chat #${c.id}`;
+                const title = this.escapeHtml(raw);
+                const time = this.formatRelativeTime(c.last_message_at);
+                const active = this.chatId === c.id ? ' active' : '';
+                return `<button type="button" class="chatbot-chat-item${active}" data-chat-id="${c.id}">
+                    <span class="chatbot-chat-item-title">${title}</span>
+                    <span class="chatbot-chat-item-time">${time}</span>
+                </button>`;
+            }).join('');
+            list.querySelectorAll('.chatbot-chat-item').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const id = parseInt(btn.dataset.chatId, 10);
+                    const chat = chats.find((c) => c.id === id);
+                    if (chat) this.selectChat(chat);
+                });
+            });
+        }
+
+        async selectChat(chat) {
+            this.chatId = chat.id;
+            this.sessionId = chat.chat_session_id || this.getOrCreateSessionId();
+            this.messages = [];
+            const messagesContainer = document.getElementById('chatbot-messages');
+            if (messagesContainer) {
+                const messageElements = messagesContainer.querySelectorAll('.chatbot-message, .chatbot-loading');
+                messageElements.forEach(el => el.remove());
+            }
+            const welcome = document.getElementById('chatbot-welcome');
+            if (welcome) welcome.style.display = 'none';
+            const msgs = await this.fetchMessages(chat.id);
+            this.messages = msgs.map((m) => ({
+                role: m.sender_type === 'user' ? 'user' : (m.sender_type === 'agent' ? 'agent' : 'assistant'),
+                content: m.message_text || '',
+            }));
+            this.messages.forEach((m) => this.addMessage(m.role, m.content));
+            this.renderChatList(await this.fetchChats());
+            this.subscribeToAgentStream(chat.id);
+        }
+
+        async handleNewChat() {
+            await this.restartConversation();
+            this.renderChatList(await this.fetchChats());
         }
 
         async clearBackendSession(sessionId) {
@@ -291,8 +692,12 @@
         }
 
         async restartConversation() {
-            // Clear backend session
+            // Clear backend session (AI service in-memory history)
             await this.clearBackendSession(this.sessionId);
+
+            // Reset chatId so next message creates a NEW chat session (when using product backend)
+            this.chatId = null;
+            this.unsubscribeFromAgentStream();
 
             // Generate new session ID
             this.sessionId = this.getOrCreateSessionId();
@@ -341,6 +746,7 @@
                             <h3 class="chatbot-header-title">Swiss AI Assistant</h3>
                         </div>
                         <div class="chatbot-header-actions">
+                            <span id="chatbot-header-user" class="chatbot-header-user" style="display: none;"></span>
                             <button id="chatbot-fullscreen" class="chatbot-icon-btn chatbot-fullscreen-btn" aria-label="Fullscreen">
                                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                     <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path>
@@ -363,8 +769,36 @@
                                     </svg>
                                     <span>Restart Conversation</span>
                                 </button>
+                                <button id="chatbot-signin" class="chatbot-menu-item" style="display: none;">
+                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path><polyline points="10 17 15 12 10 7"></polyline><line x1="15" y1="12" x2="3" y2="12"></line></svg>
+                                    <span>Sign in</span>
+                                </button>
                             </div>
                             <button id="chatbot-close" class="chatbot-icon-btn chatbot-close-btn" aria-label="Close chat">×</button>
+                        </div>
+                    </div>
+                    <div id="chatbot-window-body" class="chatbot-window-body">
+                        <div id="chatbot-sidebar" class="chatbot-sidebar" style="display: none;">
+                            <button id="chatbot-new-chat" class="chatbot-new-chat-btn">+ New chat</button>
+                            <div class="chatbot-recent-label">Recent</div>
+                            <div id="chatbot-recent-list" class="chatbot-recent-list"></div>
+                        </div>
+                        <div id="chatbot-main" class="chatbot-main">
+                    <div id="chatbot-auth-screen" class="chatbot-auth-screen" style="display: none;">
+                        <div class="chatbot-auth-content">
+                            <div class="chatbot-auth-header">
+                                <div class="chatbot-auth-logo">
+                                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                        <polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polyline>
+                                    </svg>
+                                </div>
+                                <h2 class="chatbot-auth-title">Swiss AI Assistant</h2>
+                                <p class="chatbot-auth-subtitle">The future of cottage and room booking</p>
+                            </div>
+                            <div id="chatbot-auth-form-container"></div>
+                            <p class="chatbot-auth-footer">
+                                <a href="#" target="_blank" rel="noopener">Terms of use</a> &middot; <a href="#" target="_blank" rel="noopener">Privacy policy</a>
+                            </p>
                         </div>
                     </div>
                     <div id="chatbot-messages" class="chatbot-messages">
@@ -434,6 +868,8 @@
                             Swiss AI Assistant can make mistakes. Consider checking important information.
                         </div>
                     </div>
+                        </div>
+                    </div>
                 </div>
             `;
 
@@ -473,8 +909,12 @@
             const menuDropdown = document.getElementById('chatbot-menu-dropdown');
             const restartBtn = document.getElementById('chatbot-restart');
             const fullscreenBtn = document.getElementById('chatbot-fullscreen');
+            const newChatBtn = document.getElementById('chatbot-new-chat');
 
             toggle.addEventListener('click', () => this.toggleChat());
+            if (newChatBtn) {
+                newChatBtn.addEventListener('click', () => this.handleNewChat());
+            }
             close.addEventListener('click', () => this.toggleChat());
             send.addEventListener('click', () => this.sendMessage());
             if (voice) {
@@ -567,6 +1007,15 @@
                     }
                 });
 
+                // Sign in (shows auth screen)
+                const signinBtn = document.getElementById('chatbot-signin');
+                if (signinBtn) {
+                    signinBtn.addEventListener('click', () => {
+                        menuDropdown.style.display = 'none';
+                        if (this.productBackendUrl) this.showAuthScreen();
+                    });
+                }
+
                 // Restart conversation
                 if (restartBtn) {
                     restartBtn.addEventListener('click', () => {
@@ -605,6 +1054,13 @@
 
             if (this.isOpen) {
                 chatWindow.style.display = 'flex';
+
+                // Always show welcome/chat area first (never block with auth screen)
+                this.hideAuthScreen();
+                if (this.isLoggedIn() && this.chatId) {
+                    this.subscribeToAgentStream(this.chatId);
+                }
+                this.updateHeaderUser();
 
                 // Ensure header is visible
                 const header = chatWindow.querySelector('.chatbot-header');
@@ -687,11 +1143,14 @@
                     }, 100);
                 }
 
-                // Clear backend session when opening chat to ensure fresh start
-                this.clearBackendSession(this.sessionId);
+                // Clear AI backend session when opening (only when not using product backend)
+                if (!this.isLoggedIn()) {
+                    this.clearBackendSession(this.sessionId);
+                }
             } else {
                 chatWindow.style.display = 'none';
                 widget.classList.remove('chatbot-open');
+                this.unsubscribeFromAgentStream();
 
 
                 // Reset fullscreen state when closing (desktop)
@@ -771,6 +1230,9 @@
             const messagesContainer = document.getElementById('chatbot-messages');
             const messageDiv = document.createElement('div');
             messageDiv.className = `chatbot-message chatbot-message-${role}`;
+            if (role === 'agent') {
+                messageDiv.classList.add('chatbot-message-agent');
+            }
 
             let messageHTML = '';
 
@@ -791,6 +1253,9 @@
             }
 
             // Then add the answer content (like Streamlit)
+            if (role === 'agent') {
+                messageHTML += '<p class="chatbot-agent-label">Agent</p>';
+            }
             messageHTML += `<div class="chatbot-message-content">${this.formatMessage(content)}</div>`;
 
             // Add images if available - create slider
@@ -1381,16 +1846,22 @@
             let lastScrollTime = 0;
 
             try {
-                // Use streaming endpoint
-                const response = await fetch(`${this.apiUrl}/api/chat/stream`, {
+                // Use product backend (persistence + agent) when logged in, else direct AI service
+                const chatUrl = this.isLoggedIn()
+                    ? `${this.productBackendUrl}/ai/chat/stream`
+                    : `${this.apiUrl}/api/chat/stream`;
+                const headers = { 'Content-Type': 'application/json' };
+                if (this.isLoggedIn() && this.token) {
+                    headers['Authorization'] = 'Bearer ' + this.token;
+                }
+                const body = this.isLoggedIn()
+                    ? { question, chat_id: this.chatId || undefined, session_id: this.sessionId }
+                    : { question, session_id: this.sessionId };
+
+                const response = await fetch(chatUrl, {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({
-                        question: question,
-                        session_id: this.sessionId,
-                    }),
+                    headers,
+                    body: JSON.stringify(body),
                 });
 
                 if (!response.ok) {
@@ -1554,6 +2025,13 @@
                                     }
                                     else if (data.type === 'error') {
                                         throw new Error(data.message);
+                                    }
+                                    else if (data.type === 'chat_id' && data.chat_id) {
+                                        this.chatId = data.chat_id;
+                                        this.subscribeToAgentStream(data.chat_id);
+                                        if (this.isLoggedIn() && this.productBackendUrl) {
+                                            this.fetchChats().then((chats) => this.renderChatList(chats));
+                                        }
                                     }
                                 } catch (e) {
                                     console.error('Error parsing SSE data:', e, line);
@@ -3061,6 +3539,9 @@
 
             const config = {
                 apiUrl: script?.dataset?.apiUrl || null,
+                productBackendUrl: script?.dataset?.productBackendUrl || null,
+                requireAuth: script?.dataset?.requireAuth !== 'false',
+                authToken: script?.dataset?.authToken || null,
                 theme: script?.dataset?.theme || 'light',
                 position: script?.dataset?.position || 'bottom-right',
                 primaryColor: script?.dataset?.primaryColor || '#007bff',
